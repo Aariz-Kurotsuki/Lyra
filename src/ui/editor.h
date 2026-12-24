@@ -46,6 +46,7 @@ void ate_editor_undo(AteEditor *ed);
 void ate_editor_redo(AteEditor *ed);
 void ate_editor_select_all(AteEditor *ed);
 void ate_editor_goto_line(AteEditor *ed, size_t line1);
+void ate_editor_goto_position(AteEditor *ed, size_t line1, size_t col1);
 void ate_editor_find(AteEditor *ed, const char *needle, bool forward,
                      bool case_sensitive);
 size_t ate_editor_count_matches(const AteEditor *ed, const char *needle,

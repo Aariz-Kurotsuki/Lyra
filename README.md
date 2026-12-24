@@ -24,6 +24,8 @@ as dependencies.
 - **External change handling** — an event-driven file watch (no polling):
   unchanged buffers reload automatically, while unsaved edits get a
   Reload/Dismiss banner instead of a silent overwrite.
+- **Session restore** — reopening with no arguments remembers the last file
+  and cursor position, skipped safely when missing or malformed.
 - **Five built-in themes** — Blue Rose (default), Rose, Midnight, Nord and Paper.
 
 ## Build and install
@@ -43,7 +45,8 @@ The binary installs to `/usr/local/bin/atlas-edit`. Remove it with
 ## Use it
 
 ```sh
-atlas-edit                 # start with an empty buffer
+atlas-edit                 # restore the last file/cursor, or an empty buffer
+atlas-edit --no-restore    # start with an empty buffer
 atlas-edit file.c          # open a file (or create it on first save)
 atlas-edit --theme nord file.md
 atlas-edit --line 42 src/main.c
@@ -59,6 +62,15 @@ reloading (discarding your changes) or lets you dismiss the notice and keep
 your buffer. Atomic saves made by ATLAS Edit itself do not trigger the banner.
 A deleted file shows a notice and keeps your buffer; saving recreates it.
 Reloading replaces the buffer and resets its undo history.
+
+With no file argument, ATLAS Edit restores the last session when the saved
+file still exists as a regular file: the absolute path and cursor line/column
+are stored in `$XDG_STATE_HOME/atlas-edit/session.json` (else
+`~/.local/state/atlas-edit/session.json`, or under `$ATLAS_STATE_DIR`).
+Missing, oversized or malformed session files are ignored. Only the path and
+cursor are stored — never file contents or unsaved edits. `--no-restore` or
+`restore_session=false` in the config skips restore and session writes, and
+creating a new blank document clears the saved session.
 
 ### Keys
 
@@ -102,10 +114,12 @@ font_size=12
 tab_width=4
 auto_indent=true
 line_numbers=true
+restore_session=true
 ```
 
 `theme` accepts `blue-rose`, `rose`, `midnight`, `nord` or `paper`. Setting
 `ATLAS_EDIT_THEME` or passing `--theme NAME` overrides the config file.
+`restore_session=false` disables remembering the last file and cursor.
 
 ## Integration
 
@@ -119,7 +133,7 @@ edits, cursor moves or theme changes and removed on exit.
 {
   "node": "atlas-edit",
   "contract": 1,
-  "version": "0.3.0",
+  "version": "0.4.0",
   "present": true,
   "pid": 12345,
   "updated": 1798149562,
@@ -156,23 +170,26 @@ atlas-edit --status --json
 ```
 
 This prints the current status file, or
-`{"node":"atlas-edit","contract":1,"version":"0.3.0","present":false}` when
+`{"node":"atlas-edit","contract":1,"version":"0.4.0","present":false}` when
 ATLAS Edit is not running. Treat the file as absent if the process is gone or
 the JSON is invalid.
 
-## Limitations in 0.3.0
+## Limitations in 0.4.0
 
-Still a single-document editor: no tabs, split views or session restore yet.
-Files must be valid UTF-8 (NUL bytes and binary files are rejected). Find and
-Replace is literal only (no regular expressions or per-match replace prompts).
-Long lines scroll horizontally rather than wrapping. Reloading an externally
-modified file discards unsaved edits and resets undo history.
+Still a single-document editor: no tabs or split views yet. Session restore
+remembers one file path and cursor position, not unsaved edits, undo history
+or window layout. Files must be valid UTF-8 (NUL bytes and binary files are
+rejected). Find and Replace is literal only (no regular expressions or
+per-match replace prompts). Long lines scroll horizontally rather than
+wrapping. Reloading an externally modified file discards unsaved edits and
+resets undo history.
 
 ## Development
 
 `make test` builds and runs the core self-tests (buffer, undo/redo, UTF-8,
-atomic file I/O, highlighter, literal search/replace-all, constellation mesh
-parsing and status output) without a display or GTK.
+atomic and bounded file I/O, highlighter, literal search/replace-all, JSON
+helpers, session restore validation, constellation mesh parsing and status
+output) without a display or GTK.
 Source layout and design notes are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Licence

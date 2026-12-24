@@ -1,4 +1,4 @@
-VERSION := 0.3.0
+VERSION := 0.4.0
 CC ?= cc
 PKG_CONFIG ?= pkg-config
 
@@ -12,7 +12,8 @@ GTK_CFLAGS := $(shell $(PKG_CONFIG) --cflags gtk+-3.0 cairo pango)
 GTK_LIBS := $(shell $(PKG_CONFIG) --libs gtk+-3.0 cairo pango)
 
 CORE_SRC := src/core/buffer.c src/core/fileio.c src/core/highlight.c \
-	src/core/search.c src/core/mesh.c src/core/status.c
+	src/core/search.c src/core/mesh.c src/core/json.c src/core/session.c \
+	src/core/status.c
 UI_SRC := src/ui/theme.c src/ui/editor.c src/ui/main.c
 
 .PHONY: all test clean install
@@ -20,13 +21,13 @@ UI_SRC := src/ui/theme.c src/ui/editor.c src/ui/main.c
 all: atlas-edit
 
 atlas-edit: $(CORE_SRC) $(UI_SRC) src/core/buffer.h src/core/fileio.h \
-	src/core/highlight.h src/core/search.h src/core/mesh.h \
-	src/core/status.h src/ui/theme.h src/ui/editor.h
+	src/core/highlight.h src/core/search.h src/core/mesh.h src/core/json.h \
+	src/core/session.h src/core/status.h src/ui/theme.h src/ui/editor.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(GTK_CFLAGS) -o $@ $(CORE_SRC) $(UI_SRC) $(GTK_LIBS) -lm
 
 tests/test_core: tests/test_core.c $(CORE_SRC) src/core/buffer.h \
 	src/core/fileio.h src/core/highlight.h src/core/search.h \
-	src/core/mesh.h src/core/status.h
+	src/core/mesh.h src/core/json.h src/core/session.h src/core/status.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/test_core.c $(CORE_SRC)
 
 test: tests/test_core

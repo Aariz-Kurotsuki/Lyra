@@ -1,7 +1,9 @@
 #include "core/buffer.h"
 #include "core/fileio.h"
 #include "core/highlight.h"
+#include "core/json.h"
 #include "core/mesh.h"
+#include "core/session.h"
 #include "core/search.h"
 #include "core/status.h"
 
@@ -328,6 +330,39 @@ static void test_search(void) {
 }
 
 
+static void test_json(void) {
+    char out[64];
+    const char *doc =
+        "{\"a\":\"hello\\nworld\",\"n\":12,"
+        "\"nested\":{\"x\":[1,2,{\"y\":\"z\"}]},\"after\":\"ok\"}";
+    CHECK(ate_json_get_field(doc, "a", out, sizeof out));
+    CHECK(!strcmp(out, "hello\nworld"));
+    CHECK(ate_json_get_field(doc, "n", out, sizeof out));
+    CHECK(!strcmp(out, "12"));
+    CHECK(ate_json_get_field(doc, "after", out, sizeof out));
+    CHECK(!strcmp(out, "ok"));
+    CHECK(!ate_json_get_field(doc, "missing", out, sizeof out));
+    CHECK(!ate_json_get_field("not json", "a", out, sizeof out));
+    CHECK(!ate_json_get_field("{\"a\":\"unterminated}", "a", out, sizeof out));
+    CHECK(!ate_json_get_field("{\"a\":\"x\" \"b\":1}", "a", out, sizeof out));
+    CHECK(!ate_json_get_field("{\"a\":\"x\",\"b\":1", "a", out, sizeof out));
+    CHECK(!ate_json_get_field("{\"a\":\"x\"} garbage", "a", out, sizeof out));
+    CHECK(!ate_json_get_field(
+        "{\"deep\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}",
+        "deep", out, sizeof out));
+    /* Escapes, including \u and decoded output; exact vs truncating read. */
+    char small[5];
+    CHECK(ate_json_get_field("{\"p\":\"1234567890\"}", "p", small, sizeof small));
+    CHECK(!strcmp(small, "1234"));
+    CHECK(!ate_json_get_field_exact("{\"p\":\"1234567890\"}", "p", small,
+                                    sizeof small));
+    CHECK(ate_json_get_field_exact("{\"p\":\"1234\"}", "p", small,
+                                   sizeof small));
+    CHECK(ate_json_get_field("{\"u\":\"\\u0041\\t\\\"q\\\"\"}", "u", out,
+                             sizeof out));
+    CHECK(!strcmp(out, "A\t\"q\""));
+}
+
 static void write_text_file(const char *path, const char *data) {
     FILE *f = fopen(path, "w");
     if (f) {
@@ -473,6 +508,105 @@ static void test_mesh(void) {
     rmdir(dir);
 }
 
+static void test_session(void) {
+    char tmpl[] = "/tmp/atlas-edit-session-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+    if (!dir) return;
+    char root[512], path[600], json[2048];
+    snprintf(root, sizeof root, "%s/state", dir);
+
+    AteSession s, got;
+    memset(&s, 0, sizeof s);
+    CHECK(!ate_session_load_root(&got, root));
+    CHECK(got.path[0] == '\0' && got.line == 0 && got.col == 0);
+    CHECK(!ate_session_save_root(&s, root, NULL, 0)); /* empty path */
+
+    snprintf(s.path, sizeof s.path, "/tmp/project/main.c");
+    s.line = 12;
+    s.col = 5;
+    char err[128] = "";
+    /* Nested state root is created on demand. */
+    snprintf(root, sizeof root, "%s/nested/state", dir);
+    CHECK(ate_session_save_root(&s, root, err, sizeof err));
+    CHECK(ate_session_load_root(&got, root));
+    CHECK(!strcmp(got.path, s.path) && got.line == 12 && got.col == 5);
+    snprintf(path, sizeof path, "%s/atlas-edit/session.json", root);
+    char *raw = NULL;
+    size_t rawlen = 0;
+    CHECK(ate_file_read_bounded(path, 4096, &raw, &rawlen, NULL, 0) == 0);
+    CHECK(raw && strstr(raw, "\"version\":1"));
+    CHECK(raw && strstr(raw, "\"path\":\"/tmp/project/main.c\""));
+    free(raw);
+
+    /* Invalid arguments are rejected without writing. */
+    AteSession bad = s;
+    snprintf(bad.path, sizeof bad.path, "relative/path.c");
+    CHECK(!ate_session_save_root(&bad, root, NULL, 0));
+    bad = s;
+    bad.line = 0;
+    CHECK(!ate_session_save_root(&bad, root, NULL, 0));
+    bad = s;
+    snprintf(bad.path, sizeof bad.path, "/tmp/\001" "bad");
+    CHECK(!ate_session_save_root(&bad, root, NULL, 0));
+
+    /* Malformed, non-absolute, truncated and out-of-range session files fail
+     * closed and zero the output. */
+    const char *bad_docs[] = {
+        "not json",
+        "{\"version\":2,\"path\":\"/tmp/x\",\"line\":1,\"col\":1}",
+        "{\"version\":1,\"path\":\"relative/x\",\"line\":1,\"col\":1}",
+        "{\"version\":1,\"path\":\"/tmp/x\\u0001\",\"line\":1,\"col\":1}",
+        "{\"version\":1,\"path\":\"/tmp/x\",\"line\":0,\"col\":1}",
+        "{\"version\":1,\"path\":\"/tmp/x\",\"line\":1,\"col\":-2}",
+        "{\"version\":1,\"path\":\"/tmp/x\",\"line\":999999999999,\"col\":1}",
+        "{\"version\":1,\"path\":\"/tmp/x\",\"line\":1}",
+    };
+    for (size_t i = 0; i < sizeof bad_docs / sizeof bad_docs[0]; i++) {
+        write_text_file(path, bad_docs[i]);
+        memset(&got, 0x5a, sizeof got);
+        CHECK(!ate_session_load_root(&got, root));
+        CHECK(got.path[0] == '\0' && got.line == 0 && got.col == 0);
+    }
+    /* An oversized path field (no truncation accepted). */
+    size_t p = 0;
+    p += (size_t)snprintf(json + p, sizeof json - p,
+                          "{\"version\":1,\"path\":\"/");
+    for (int i = 0; i < 1100; i++) json[p++] = 'a';
+    snprintf(json + p, sizeof json - p, "\",\"line\":1,\"col\":1}");
+    write_text_file(path, json);
+    CHECK(!ate_session_load_root(&got, root));
+
+    /* Oversized file and NUL bytes fail closed. */
+    memset(json, ' ', sizeof json - 1);
+    json[sizeof json - 1] = '\0';
+    write_text_file(path, json);
+    CHECK(!ate_session_load_root(&got, root));
+    FILE *nf = fopen(path, "wb");
+    if (nf) {
+        const char nuldoc[] = "{\"version\":1,\"path\":\"/tmp/x\",\"line\":1,\"col\":1}\0";
+        fwrite(nuldoc, 1, sizeof nuldoc, nf);
+        fclose(nf);
+    }
+    CHECK(!ate_session_load_root(&got, root));
+
+    /* Bounded reader rejects files over the limit and NUL bytes. */
+    write_text_file(path, "0123456789");
+    char *data = NULL;
+    CHECK(ate_file_read_bounded(path, 10, &data, NULL, NULL, 0) == 0);
+    CHECK(data && !strcmp(data, "0123456789"));
+    free(data);
+    CHECK(ate_file_read_bounded(path, 5, &data, NULL, NULL, 0) != 0);
+
+    ate_session_remove_root(root);
+    CHECK(!ate_session_load_root(&got, root));
+    snprintf(path, sizeof path, "%s/atlas-edit", root);
+    rmdir(path);
+    snprintf(path, sizeof path, "%s/nested", dir);
+    rmdir(path);
+    rmdir(dir);
+}
+
 int main(void) {
     test_buffer_editing();
     test_utf8();
@@ -481,6 +615,8 @@ int main(void) {
     test_status();
     test_search();
     test_mesh();
+    test_json();
+    test_session();
     printf("atlas-edit core tests: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

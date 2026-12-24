@@ -16,10 +16,13 @@ ATLAS Edit is split into a display-free core (`src/core`) and a GTK3/Cairo UI
   so new typing after a jump starts a fresh step. Undo history is cleared on
   load and on `ate_buffer_set_text`.
 - **`fileio.c` / `fileio.h`** — guarded reads reject directories and size
-  buffers from `fstat` when possible. `ate_file_write_atomic` resolves
-  symlinks with `realpath`, copies the existing mode (new files get `0644`),
-  writes a `mkstemp` file in the target directory, `fsync`s it and renames it
-  over the target. Errors are reported with the path and `strerror`.
+  buffers from `fstat` when possible. `ate_file_read_bounded` reads small
+  regular files (status/session JSON) up to a byte cap and rejects NUL bytes;
+  `ate_mkdir_p` creates state directories with a caller-supplied mode.
+  `ate_file_write_atomic` resolves symlinks with `realpath`, copies the
+  existing mode (new files get `0644`), writes a `mkstemp` file in the target
+  directory, `fsync`s it and renames it over the target. Errors are reported
+  with the path and `strerror`.
 - **`highlight.c` / `highlight.h`** — small line tokenizers for C, Python,
   JavaScript, JSON, Markdown and Shell, selected from the file extension.
   Each line returns spans (byte ranges + token kind) and a carry-over state
@@ -29,14 +32,26 @@ ATLAS Edit is split into a display-free core (`src/core`) and a GTK3/Cairo UI
   whole buffer in memory and commits it as one undo record (marked
   non-mergeable so the next typing run starts a fresh step). Invalid UTF-8
   replacements are rejected before the buffer is touched.
+- **`json.c` / `json.h`** — shared defensive JSON helpers: extract one
+  top-level field from a flat object while validating the whole document
+  (strings decoded, nested values skipped with a depth limit, trailing
+  garbage rejected), an exact non-truncating variant for paths, and a string
+  writer that escapes quotes, backslashes and controls.
 - **`mesh.c` / `mesh.h`** — passive, read-only reader for sibling contract-v1
   status files (`atlas-terminal`, `atex`, `atfind`) under the cache root.
-  Reads are bounded to 64 KiB, parse a small JSON subset defensively, require
+  Reads are bounded to 64 KiB, parse JSON fields through `json.c`, require
   matching `node` and `present:true`, and treat dead pids as absent. Produces
   a compact status-bar summary, multiline tooltip details, structured JSON
   and the `--mesh` CLI output. Nothing is polled or spawned.
-- **`status.c` / `status.h`** — builds the contract-v1 JSON in memory and
-  writes it with the atomic file writer to
+- **`session.c` / `session.h`** — reads and writes the last-session JSON
+  (`version`, absolute `path`, 1-based `line` and byte `col`) under
+  `<state>/atlas-edit/session.json` (state root = `$ATLAS_STATE_DIR`, else
+  `$XDG_STATE_HOME`, else `~/.local/state`). Loads are bounded to 16 KiB,
+  require version 1, an absolute UTF-8 path without control bytes, and
+  in-range positions; anything else fails closed and zeros the result. Saves
+  validate first and use the atomic writer.
+- **`status.c` / `status.h`** — builds the contract-v1 JSON in memory with the
+  shared JSON writer and writes it with the atomic file writer to
   `<cache>/atlas-edit/status.json`. `--status --json` prints the file, or a
   minimal `present:false` object. `ate_status_remove` deletes it on exit.
 
@@ -56,17 +71,23 @@ ATLAS Edit is split into a display-free core (`src/core`) and a GTK3/Cairo UI
   handlers do click/drag/double/triple selection, middle-click paste and
   wheel/horizontal scrolling. A timer blinks the caret; it is only a UI
   redraw and does no I/O. Clipboard paste is asynchronous via GTK. The editor
-  exposes match counting and single-step replace-all to the find bar; save
-  resolves the language before calling the buffer save so a path aliasing
-  `buf.path` cannot go stale. Reload keeps the cursor line/column where
-  possible while `ate_editor_matches_data` compares disk bytes against buffer
-  lines (accepting LF or CRLF separators).
-- **`main.c`** — CLI parsing (`--status`, `--mesh`, `--json`), optional
-  config, header bar, header menu, two-row find/replace bar with live match
-  count, status bar with optional constellation readout, dialogs (Open, Save
-  As, Go to Line, About, error and discard confirmation), drag-and-drop of
-  `text/uri-list`, and the debounced status writer. The mesh readout is
-  refreshed at startup and on window focus-in, never on a timer. A
+  exposes match counting and single-step replace-all to the find bar;
+  `ate_editor_goto_position` places the cursor at a validated 1-based
+  line/column and clamps to a UTF-8 boundary. Save resolves the language
+  before calling the buffer save so a path aliasing `buf.path` cannot go
+  stale. Reload keeps the cursor line/column where possible while
+  `ate_editor_matches_data` compares disk bytes against buffer lines
+  (accepting LF or CRLF separators).
+- **`main.c`** — CLI parsing (`--status`, `--mesh`, `--json`, `--no-restore`),
+  optional config, header bar, header menu, two-row find/replace bar with
+  live match count, status bar with optional constellation readout, dialogs
+  (Open, Save As, Go to Line, About, error and discard confirmation),
+  drag-and-drop of `text/uri-list`, and the debounced status writer. On a
+  no-argument start it restores a saved session only if the path is still a
+  regular file and opening succeeds; failures fall back to a blank document.
+  The same debounced timer writes the session (absolute path plus cursor) and
+  `destroy` syncs it once more, while a blank buffer removes it. The mesh
+  readout is refreshed at startup and on window focus-in, never on a timer. A
   `GFileMonitor` watches the open file's path; events are debounced 220 ms and
   reconciled against a stored mtime-nanosecond/size stamp so ATLAS Edit's own
   atomic saves are ignored. Clean buffers reload automatically, modified
@@ -87,6 +108,10 @@ ATLAS Edit is split into a display-free core (`src/core`) and a GTK3/Cairo UI
   no shell.
 - Sibling status files are treated as untrusted input: bounded reads, no NUL
   bytes, bounded JSON nesting, live-pid checks and fallback to absent.
+- Session files are untrusted too: bounded reads, exact version/path fields,
+  absolute path required, no control characters, bounded positions, and
+  fallback to a blank document on any failure. No file contents or unsaved
+  edits are ever written to the session file.
 - External file changes are only applied automatically when the buffer is
   unmodified. Modified buffers require explicit confirmation before reload,
   invalid UTF-8 on disk is skipped with a banner, and own atomic saves are
@@ -100,5 +125,6 @@ ATLAS Edit is split into a display-free core (`src/core`) and a GTK3/Cairo UI
 coalescing, undo/redo, UTF-8 validation and stepping, atomic save with CRLF,
 mode preservation, symlink handling, highlighter spans and multi-line state,
 literal search/count and single-step replace-all (including non-merging
-undo), constellation mesh parsing with malformed/dead-pid/present:false cases,
-and the status writer/reader.
+undo), JSON field extraction and malformed-input cases, bounded file reads,
+session save/load validation and rejection paths, constellation mesh parsing
+with malformed/dead-pid/present:false cases, and the status writer/reader.

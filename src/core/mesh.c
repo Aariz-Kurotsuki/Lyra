@@ -1,19 +1,16 @@
 #include "core/mesh.h"
 
-#include "core/buffer.h"
+#include "core/fileio.h"
+#include "core/json.h"
 
 #include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #ifndef ATE_VERSION
-#define ATE_VERSION "0.3.0"
+#define ATE_VERSION "0.4.0"
 #endif
 
 #define ATE_MESH_STATUS_MAX (64 * 1024)
@@ -58,204 +55,6 @@ static char *cache_root(void) {
     return p;
 }
 
-static const char *skip_ws(const char *p) {
-    while (p && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
-    return p;
-}
-
-/* Parses a JSON string starting at the opening quote. Copies decoded bytes
- * into out when provided, trimming trailing bytes until valid UTF-8. Returns
- * the position after the closing quote, or NULL when malformed. */
-static const char *parse_json_string(const char *p, char *out, size_t outsz) {
-    if (!p || *p != '"') return NULL;
-    p++;
-    size_t o = 0;
-    if (out && outsz) out[0] = '\0';
-    while (*p && *p != '"') {
-        unsigned char c = (unsigned char)*p++;
-        if (c < 0x20) return NULL;
-        if (c == '\\') {
-            char e = *p++;
-            if (!e) return NULL;
-            switch (e) {
-            case '"': c = '"'; break;
-            case '\\': c = '\\'; break;
-            case '/': c = '/'; break;
-            case 'b': c = '\b'; break;
-            case 'f': c = '\f'; break;
-            case 'n': c = '\n'; break;
-            case 'r': c = '\r'; break;
-            case 't': c = '\t'; break;
-            case 'u': {
-                unsigned v = 0;
-                for (int i = 0; i < 4; i++) {
-                    char h = p[i];
-                    if (!h) return NULL;
-                    unsigned d;
-                    if (h >= '0' && h <= '9')
-                        d = (unsigned)(h - '0');
-                    else if (h >= 'a' && h <= 'f')
-                        d = (unsigned)(h - 'a' + 10);
-                    else if (h >= 'A' && h <= 'F')
-                        d = (unsigned)(h - 'A' + 10);
-                    else
-                        return NULL;
-                    v = (v << 4) | d;
-                }
-                p += 4;
-                c = v < 0x80 ? (unsigned char)v : '?';
-                break;
-            }
-            default:
-                return NULL;
-            }
-        }
-        if (out && o + 1 < outsz) out[o++] = (char)c;
-    }
-    if (*p != '"') return NULL;
-    if (out && outsz) {
-        out[o] = '\0';
-        while (o > 0 && !ate_utf8_valid(out, o)) out[--o] = '\0';
-    }
-    return p + 1;
-}
-
-static const char *skip_json_value(const char *p, int depth) {
-    if (depth > 32) return NULL;
-    p = skip_ws(p);
-    if (*p == '"') return parse_json_string(p, NULL, 0);
-    if (*p == '{' || *p == '[') {
-        char open = *p;
-        char close = open == '{' ? '}' : ']';
-        p++;
-        for (;;) {
-            p = skip_ws(p);
-            if (*p == close) return p + 1;
-            if (!*p) return NULL;
-            if (open == '{') {
-                p = parse_json_string(p, NULL, 0);
-                if (!p) return NULL;
-                p = skip_ws(p);
-                if (*p != ':') return NULL;
-                p++;
-            }
-            p = skip_json_value(p, depth + 1);
-            if (!p) return NULL;
-            p = skip_ws(p);
-            if (*p == ',') {
-                p++;
-                continue;
-            }
-            if (*p == close) return p + 1;
-            return NULL;
-        }
-    }
-    const char *start = p;
-    while (*p && *p != ',' && *p != '}' && *p != ']' && *p != ' ' &&
-           *p != '\t' && *p != '\n' && *p != '\r')
-        p++;
-    if (p == start) return NULL;
-    return p;
-}
-
-/* Extracts one top-level field from a flat JSON object as an undecoded token
- * (string contents are decoded when the value is a string). Returns false
- * when the object is malformed or the key is absent. */
-static bool json_top_field(const char *json, const char *want, char *out,
-                           size_t outsz) {
-    if (!json || !want) return false;
-    if (out && outsz) out[0] = '\0';
-    const char *p = skip_ws(json);
-    if (*p != '{') return false;
-    p++;
-    for (;;) {
-        p = skip_ws(p);
-        if (*p == '}') return false;
-        char key[64];
-        p = parse_json_string(p, key, sizeof key);
-        if (!p) return false;
-        p = skip_ws(p);
-        if (*p != ':') return false;
-        p = skip_ws(p + 1);
-        if (!*p) return false;
-        bool match = strcmp(key, want) == 0;
-        if (*p == '"') {
-            if (match)
-                return parse_json_string(p, out, outsz) != NULL;
-            p = parse_json_string(p, NULL, 0);
-            if (!p) return false;
-        } else {
-            const char *val = p;
-            p = skip_json_value(p, 0);
-            if (!p) return false;
-            if (match) {
-                if (!out || outsz == 0) return true;
-                size_t n = (size_t)(p - val);
-                if (n >= outsz) n = outsz - 1;
-                memcpy(out, val, n);
-                out[n] = '\0';
-                return true;
-            }
-        }
-        p = skip_ws(p);
-        if (*p == ',') {
-            p++;
-            continue;
-        }
-        if (*p == '}') return false;
-        return false;
-    }
-}
-
-static int read_status_file(const char *path, char **out, size_t *out_len) {
-    if (!path || !out) return -1;
-    *out = NULL;
-    if (out_len) *out_len = 0;
-    int fd;
-    do {
-        fd = open(path, O_RDONLY | O_CLOEXEC);
-    } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return -1;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
-        (st.st_size > 0 &&
-         (unsigned long long)st.st_size > ATE_MESH_STATUS_MAX)) {
-        close(fd);
-        return -1;
-    }
-    char *buf = malloc(ATE_MESH_STATUS_MAX + 1);
-    if (!buf) {
-        close(fd);
-        return -1;
-    }
-    size_t len = 0;
-    for (;;) {
-        if (len >= ATE_MESH_STATUS_MAX) {
-            free(buf);
-            close(fd);
-            return -1;
-        }
-        ssize_t n = read(fd, buf + len, ATE_MESH_STATUS_MAX - len);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            free(buf);
-            close(fd);
-            return -1;
-        }
-        if (n == 0) break;
-        len += (size_t)n;
-    }
-    close(fd);
-    buf[len] = '\0';
-    if (len > 0 && memchr(buf, '\0', len)) {
-        free(buf);
-        return -1;
-    }
-    *out = buf;
-    if (out_len) *out_len = len;
-    return 0;
-}
-
 static bool parse_json_long(const char *tok, long *out) {
     if (!tok || !tok[0]) return false;
     char *end = NULL;
@@ -291,13 +90,13 @@ static void mesh_load_node(AteMeshNode *n, const char *cache_root,
                            ate_mesh_node_id(kind));
     if (written < 0 || (size_t)written >= sizeof path) return;
     char *data = NULL;
-    if (read_status_file(path, &data, NULL) != 0) return;
+    if (ate_file_read_bounded(path, ATE_MESH_STATUS_MAX, &data, NULL, NULL, 0) != 0) return;
 
     char node_id[40] = "";
     char present[16] = "";
-    if (!json_top_field(data, "node", node_id, sizeof node_id) ||
+    if (!ate_json_get_field(data, "node", node_id, sizeof node_id) ||
         strcmp(node_id, ate_mesh_node_id(kind)) != 0 ||
-        !json_top_field(data, "present", present, sizeof present) ||
+        !ate_json_get_field(data, "present", present, sizeof present) ||
         strcmp(present, "true") != 0) {
         free(data);
         return;
@@ -305,7 +104,7 @@ static void mesh_load_node(AteMeshNode *n, const char *cache_root,
 
     char tok[64] = "";
     long pid = 0;
-    bool has_pid = json_top_field(data, "pid", tok, sizeof tok) &&
+    bool has_pid = ate_json_get_field(data, "pid", tok, sizeof tok) &&
                    parse_json_long(tok, &pid);
     if (has_pid && !pid_alive(pid)) {
         free(data);
@@ -320,20 +119,20 @@ static void mesh_load_node(AteMeshNode *n, const char *cache_root,
 
     n->present = true;
     n->pid = pid;
-    json_top_field(data, "version", n->version, sizeof n->version);
-    if (json_top_field(data, "updated", tok, sizeof tok)) {
+    ate_json_get_field(data, "version", n->version, sizeof n->version);
+    if (ate_json_get_field(data, "updated", tok, sizeof tok)) {
         long u = 0;
         if (parse_json_long(tok, &u)) n->updated = u;
     }
     if (kind == ATE_MESH_TERMINAL) {
-        json_top_field(data, "cwd", n->cwd, sizeof n->cwd);
-        json_top_field(data, "theme", n->theme, sizeof n->theme);
-        json_top_field(data, "branch", n->branch, sizeof n->branch);
+        ate_json_get_field(data, "cwd", n->cwd, sizeof n->cwd);
+        ate_json_get_field(data, "theme", n->theme, sizeof n->theme);
+        ate_json_get_field(data, "branch", n->branch, sizeof n->branch);
     } else if (kind == ATE_MESH_ATEX) {
-        json_top_field(data, "cwd", n->cwd, sizeof n->cwd);
+        ate_json_get_field(data, "cwd", n->cwd, sizeof n->cwd);
     } else if (kind == ATE_MESH_ATFIND) {
-        json_top_field(data, "root", n->root, sizeof n->root);
-        if (json_top_field(data, "entries", tok, sizeof tok)) {
+        ate_json_get_field(data, "root", n->root, sizeof n->root);
+        if (ate_json_get_field(data, "entries", tok, sizeof tok)) {
             unsigned long long entries = 0;
             if (parse_json_ull(tok, &entries)) n->entries = entries;
         }
@@ -353,29 +152,6 @@ void ate_mesh_load(AteMesh *mesh) {
     char *root = cache_root();
     ate_mesh_load_root(mesh, root);
     free(root);
-}
-
-static void json_write_str(FILE *f, const char *s) {
-    if (!f) return;
-    fputc('"', f);
-    if (s) {
-        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-            switch (*p) {
-            case '"': fputs("\\\"", f); break;
-            case '\\': fputs("\\\\", f); break;
-            case '\n': fputs("\\n", f); break;
-            case '\r': fputs("\\r", f); break;
-            case '\t': fputs("\\t", f); break;
-            default:
-                if (*p < 0x20)
-                    fprintf(f, "\\u%04x", *p);
-                else
-                    fputc(*p, f);
-                break;
-            }
-        }
-    }
-    fputc('"', f);
 }
 
 static void format_count(char *out, size_t outsz, unsigned long long v) {
@@ -514,7 +290,7 @@ char *ate_mesh_json(const AteMesh *mesh) {
     for (int k = 0; k < ATE_MESH_COUNT; k++) {
         const AteMeshNode *n = &mesh->node[k];
         if (k) fputc(',', f);
-        json_write_str(f, ate_mesh_node_id((AteMeshKind)k));
+        ate_json_write_string(f, ate_mesh_node_id((AteMeshKind)k));
         fputc(':', f);
         if (!n->present) {
             fputs("{\"present\":false}", f);
@@ -524,21 +300,21 @@ char *ate_mesh_json(const AteMesh *mesh) {
         if (n->pid) fprintf(f, ",\"pid\":%ld", n->pid);
         if (n->updated) fprintf(f, ",\"updated\":%ld", n->updated);
         fputs(",\"version\":", f);
-        json_write_str(f, n->version);
+        ate_json_write_string(f, n->version);
         if (k == ATE_MESH_TERMINAL) {
             fputs(",\"cwd\":", f);
-            json_write_str(f, n->cwd);
+            ate_json_write_string(f, n->cwd);
             fputs(",\"theme\":", f);
-            json_write_str(f, n->theme);
+            ate_json_write_string(f, n->theme);
             fputs(",\"branch\":", f);
-            json_write_str(f, n->branch);
+            ate_json_write_string(f, n->branch);
         } else if (k == ATE_MESH_ATEX) {
             fputs(",\"cwd\":", f);
-            json_write_str(f, n->cwd);
+            ate_json_write_string(f, n->cwd);
         } else if (k == ATE_MESH_ATFIND) {
             fprintf(f, ",\"entries\":%llu", n->entries);
             fputs(",\"root\":", f);
-            json_write_str(f, n->root);
+            ate_json_write_string(f, n->root);
         }
         fputc('}', f);
     }

@@ -96,6 +96,112 @@ int ate_file_read(const char *path, char **out, size_t *out_len, char *err,
     return 0;
 }
 
+int ate_file_read_bounded(const char *path, size_t max, char **out,
+                          size_t *out_len, char *err, size_t errsz) {
+    if (out_len) *out_len = 0;
+    if (!path || !out) {
+        set_error(err, errsz, path, "invalid arguments", 0);
+        return -1;
+    }
+    *out = NULL;
+    int fd = -1;
+    do {
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        int e = errno;
+        set_error(err, errsz, path, "open failed", e);
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        int e = errno;
+        close(fd);
+        set_error(err, errsz, path, "not a regular file", e);
+        return -1;
+    }
+    if (st.st_size > 0 && (unsigned long long)st.st_size > max) {
+        close(fd);
+        set_error(err, errsz, path, "file too large", 0);
+        return -1;
+    }
+    char *buf = malloc(max + 1);
+    if (!buf) {
+        close(fd);
+        set_error(err, errsz, path, "out of memory", 0);
+        return -1;
+    }
+    size_t len = 0;
+    for (;;) {
+        if (len >= max) {
+            char extra;
+            ssize_t n = read(fd, &extra, 1);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) {
+                int e = errno;
+                free(buf);
+                close(fd);
+                set_error(err, errsz, path, "read failed", e);
+                return -1;
+            }
+            if (n > 0) {
+                free(buf);
+                close(fd);
+                set_error(err, errsz, path, "file too large", 0);
+                return -1;
+            }
+            break;
+        }
+        ssize_t n = read(fd, buf + len, max - len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            free(buf);
+            close(fd);
+            set_error(err, errsz, path, "read failed", e);
+            return -1;
+        }
+        if (n == 0) break;
+        len += (size_t)n;
+    }
+    close(fd);
+    buf[len] = '\0';
+    if (len > 0 && memchr(buf, '\0', len)) {
+        free(buf);
+        set_error(err, errsz, path, "contains NUL bytes", 0);
+        return -1;
+    }
+    *out = buf;
+    if (out_len) *out_len = len;
+    return 0;
+}
+
+int ate_mkdir_p(const char *path, int mode) {
+    if (!path || !path[0]) return -1;
+    char *tmp = malloc(strlen(path) + 1);
+    if (!tmp) return -1;
+    strcpy(tmp, path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = '\0';
+        if (mkdir(tmp, (mode_t)mode) != 0 && errno != EEXIST) {
+            int e = errno;
+            free(tmp);
+            errno = e;
+            return -1;
+        }
+        *p = '/';
+    }
+    if (mkdir(tmp, (mode_t)mode) != 0 && errno != EEXIST) {
+        int e = errno;
+        free(tmp);
+        errno = e;
+        return -1;
+    }
+    free(tmp);
+    return 0;
+}
+
 static int write_all(int fd, const char *data, size_t len, int *out_err) {
     size_t off = 0;
     while (off < len) {

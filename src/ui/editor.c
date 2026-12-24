@@ -982,6 +982,14 @@ void ate_editor_goto_line(AteEditor *ed, size_t line1) {
     set_cursor_internal(ed, line, 0, false);
 }
 
+void ate_editor_goto_position(AteEditor *ed, size_t line1, size_t col1) {
+    if (!ed || ed->buf.count == 0) return;
+    size_t line = line1 > 0 ? line1 - 1 : 0;
+    size_t col = col1 > 0 ? col1 - 1 : 0;
+    ed->has_sel = false;
+    set_cursor_internal(ed, line, col, false);
+}
+
 static const char *line_ptr(const AteLine *l) {
     return l->data ? l->data : "";
 }

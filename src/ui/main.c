@@ -6,12 +6,13 @@
 
 #include "core/fileio.h"
 #include "core/mesh.h"
+#include "core/session.h"
 #include "core/status.h"
 #include "ui/editor.h"
 #include "ui/theme.h"
 
 #ifndef ATE_VERSION
-#define ATE_VERSION "0.3.0"
+#define ATE_VERSION "0.4.0"
 #endif
 
 typedef struct {
@@ -21,6 +22,7 @@ typedef struct {
     int tab_width;
     bool auto_indent;
     bool line_numbers;
+    bool restore_session;
 } Config;
 
 typedef struct {
@@ -92,6 +94,7 @@ static void config_defaults(Config *c) {
     c->tab_width = 4;
     c->auto_indent = true;
     c->line_numbers = true;
+    c->restore_session = true;
 }
 
 static char *config_path(void) {
@@ -137,6 +140,9 @@ static void config_load(Config *c) {
         } else if (!strcmp(key, "line_numbers")) {
             bool b;
             if (parse_bool(val, &b)) c->line_numbers = b;
+        } else if (!strcmp(key, "restore_session")) {
+            bool b;
+            if (parse_bool(val, &b)) c->restore_session = b;
         }
     }
     fclose(f);
@@ -272,6 +278,27 @@ static void update_ui(App *app) {
         gtk_style_context_remove_class(sc, "ate-accent");
 }
 
+static void session_sync(App *app) {
+    if (!app || !app->cfg.restore_session) return;
+    const char *path = app->ed ? ate_editor_path(app->ed) : NULL;
+    if (!path || !path[0]) {
+        ate_session_remove();
+        return;
+    }
+    char *abs = g_canonicalize_filename(path, NULL);
+    if (!abs) return;
+    AteSession s;
+    memset(&s, 0, sizeof s);
+    size_t n = strlen(abs);
+    if (n < sizeof s.path) {
+        memcpy(s.path, abs, n + 1);
+        s.line = ate_editor_line(app->ed) + 1;
+        s.col = ate_editor_col(app->ed) + 1;
+        ate_session_save(&s);
+    }
+    g_free(abs);
+}
+
 static gboolean status_timer_cb(gpointer data) {
     App *app = data;
     app->status_timer = 0;
@@ -286,6 +313,7 @@ static gboolean status_timer_cb(gpointer data) {
         .theme = app->theme->id,
     };
     ate_status_write(&st);
+    session_sync(app);
     return G_SOURCE_REMOVE;
 }
 
@@ -1024,6 +1052,7 @@ static void on_destroy(GtkWidget *w, gpointer data) {
         app->status_timer = 0;
     }
     watch_disarm(app);
+    session_sync(app);
     ate_status_remove();
     if (app->ed) {
         ate_editor_free(app->ed);
@@ -1283,6 +1312,7 @@ static void print_usage(const char *prog) {
            "Options:\n"
            "  --theme NAME       use a theme (blue-rose, rose, midnight, nord, paper)\n"
            "  --line N           jump to line N after opening\n"
+           "  --no-restore       start with a blank buffer, skipping session restore\n"
            "  --status [--json]  print the published ATLAS status JSON\n"
            "  --mesh [--json]    print sibling ATLAS constellation nodes\n"
            "  --version          print version\n"
@@ -1297,6 +1327,7 @@ int main(int argc, char **argv) {
     bool status_mode = false;
     bool mesh_mode = false;
     bool json_mode = false;
+    bool no_restore = false;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--version")) {
@@ -1317,6 +1348,10 @@ int main(int argc, char **argv) {
         }
         if (!strcmp(a, "--json")) {
             json_mode = true;
+            continue;
+        }
+        if (!strcmp(a, "--no-restore")) {
+            no_restore = true;
             continue;
         }
         if (!strcmp(a, "--theme") && i + 1 < argc) {
@@ -1376,9 +1411,26 @@ int main(int argc, char **argv) {
             schedule_status(&app);
         }
     } else {
-        ate_editor_new_document(app.ed);
-        update_ui(&app);
-        schedule_status(&app);
+        bool restored = false;
+        AteSession sess;
+        if (!no_restore && app.cfg.restore_session &&
+            ate_session_load(&sess) &&
+            g_file_test(sess.path, G_FILE_TEST_IS_REGULAR)) {
+            char err[512] = "";
+            if (ate_editor_open(app.ed, sess.path, err, sizeof err) == 0) {
+                watch_arm(&app, ate_editor_path(app.ed));
+                update_ui(&app);
+                schedule_status(&app);
+                if (goto_line <= 0)
+                    ate_editor_goto_position(app.ed, sess.line, sess.col);
+                restored = true;
+            }
+        }
+        if (!restored) {
+            ate_editor_new_document(app.ed);
+            update_ui(&app);
+            schedule_status(&app);
+        }
     }
     if (goto_line > 0) ate_editor_goto_line(app.ed, (size_t)goto_line);
     ate_editor_focus_text(app.ed);
