@@ -58,14 +58,21 @@ ATLAS Edit is split into a display-free core (`src/core`) and a GTK3/Cairo UI
   redraw and does no I/O. Clipboard paste is asynchronous via GTK. The editor
   exposes match counting and single-step replace-all to the find bar; save
   resolves the language before calling the buffer save so a path aliasing
-  `buf.path` cannot go stale.
+  `buf.path` cannot go stale. Reload keeps the cursor line/column where
+  possible while `ate_editor_matches_data` compares disk bytes against buffer
+  lines (accepting LF or CRLF separators).
 - **`main.c`** — CLI parsing (`--status`, `--mesh`, `--json`), optional
   config, header bar, header menu, two-row find/replace bar with live match
   count, status bar with optional constellation readout, dialogs (Open, Save
   As, Go to Line, About, error and discard confirmation), drag-and-drop of
   `text/uri-list`, and the debounced status writer. The mesh readout is
-  refreshed at startup and on window focus-in, never on a timer. The status
-  timer is replaced on each change; on shutdown a pending timer is removed and
+  refreshed at startup and on window focus-in, never on a timer. A
+  `GFileMonitor` watches the open file's path; events are debounced 220 ms and
+  reconciled against a stored mtime-nanosecond/size stamp so ATLAS Edit's own
+  atomic saves are ignored. Clean buffers reload automatically, modified
+  buffers get a top banner with Reload (confirm first) and Dismiss, and a
+  removed file shows a notice until saved. The status timer is replaced on
+  each change; on shutdown pending timers and the monitor are released and
   the status file is deleted in `destroy`.
 
 ## Safety choices
@@ -80,6 +87,10 @@ ATLAS Edit is split into a display-free core (`src/core`) and a GTK3/Cairo UI
   no shell.
 - Sibling status files are treated as untrusted input: bounded reads, no NUL
   bytes, bounded JSON nesting, live-pid checks and fallback to absent.
+- External file changes are only applied automatically when the buffer is
+  unmodified. Modified buffers require explicit confirmation before reload,
+  invalid UTF-8 on disk is skipped with a banner, and own atomic saves are
+  filtered by the disk stamp.
 - No network access, telemetry, background daemons or polling of other
   processes.
 

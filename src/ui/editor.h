@@ -17,6 +17,8 @@ void ate_editor_new_document(AteEditor *ed);
 bool ate_editor_save(AteEditor *ed, const char *path, char *err, size_t errsz);
 bool ate_editor_save_current(AteEditor *ed, char *err, size_t errsz);
 void ate_editor_close_document(AteEditor *ed);
+int ate_editor_reload(AteEditor *ed, char *err, size_t errsz);
+bool ate_editor_matches_data(const AteEditor *ed, const char *data, size_t len);
 
 /* State. */
 bool ate_editor_modified(const AteEditor *ed);

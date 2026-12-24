@@ -21,6 +21,9 @@ as dependencies.
   replace-all that undoes in one step.
 - **Constellation mesh readout** — a passive status-bar view of live sibling
   nodes (ATLAS Terminal, ATEX, AT-Find) with no polling.
+- **External change handling** — an event-driven file watch (no polling):
+  unchanged buffers reload automatically, while unsaved edits get a
+  Reload/Dismiss banner instead of a silent overwrite.
 - **Five built-in themes** — Blue Rose (default), Rose, Midnight, Nord and Paper.
 
 ## Build and install
@@ -49,6 +52,13 @@ atlas-edit --mesh            # print live sibling ATLAS nodes
 
 Missing files open as a new buffer with that path, so the first save writes
 there. You can also drag a file onto the window.
+
+If an open file changes on disk, ATLAS Edit reloads it automatically when the
+buffer has no unsaved edits. If you have unsaved edits, a banner asks before
+reloading (discarding your changes) or lets you dismiss the notice and keep
+your buffer. Atomic saves made by ATLAS Edit itself do not trigger the banner.
+A deleted file shows a notice and keeps your buffer; saving recreates it.
+Reloading replaces the buffer and resets its undo history.
 
 ### Keys
 
@@ -109,7 +119,7 @@ edits, cursor moves or theme changes and removed on exit.
 {
   "node": "atlas-edit",
   "contract": 1,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "present": true,
   "pid": 12345,
   "updated": 1798149562,
@@ -146,17 +156,17 @@ atlas-edit --status --json
 ```
 
 This prints the current status file, or
-`{"node":"atlas-edit","contract":1,"version":"0.2.0","present":false}` when
+`{"node":"atlas-edit","contract":1,"version":"0.3.0","present":false}` when
 ATLAS Edit is not running. Treat the file as absent if the process is gone or
 the JSON is invalid.
 
-## Limitations in 0.2.0
+## Limitations in 0.3.0
 
 Still a single-document editor: no tabs, split views or session restore yet.
 Files must be valid UTF-8 (NUL bytes and binary files are rejected). Find and
 Replace is literal only (no regular expressions or per-match replace prompts).
-Long lines scroll horizontally rather than wrapping. External changes to an
-open file are not watched.
+Long lines scroll horizontally rather than wrapping. Reloading an externally
+modified file discards unsaved edits and resets undo history.
 
 ## Development
 

@@ -1691,6 +1691,53 @@ void ate_editor_close_document(AteEditor *ed) {
     ate_editor_new_document(ed);
 }
 
+bool ate_editor_matches_data(const AteEditor *ed, const char *data, size_t len) {
+    if (!ed) return false;
+    if (!data) data = "";
+    size_t pos = 0;
+    for (size_t i = 0; i < ed->buf.count; i++) {
+        const AteLine *l = &ed->buf.lines[i];
+        if (pos > len || l->len > len - pos) return false;
+        if (l->len && memcmp(data + pos, l->data, l->len) != 0) return false;
+        pos += l->len;
+        if (i + 1 < ed->buf.count) {
+            if (pos >= len) return false;
+            if (data[pos] == '\r' && pos + 1 < len && data[pos + 1] == '\n')
+                pos += 2;
+            else if (data[pos] == '\n')
+                pos++;
+            else
+                return false;
+        }
+    }
+    return pos == len;
+}
+
+int ate_editor_reload(AteEditor *ed, char *err, size_t errsz) {
+    if (!ed) return -1;
+    const char *path = ed->buf.path;
+    if (!path || !path[0]) {
+        if (err && errsz) snprintf(err, errsz, "No file to reload");
+        return -1;
+    }
+    size_t line = ed->cur_line, col = ed->cur_col;
+    if (ate_buffer_load(&ed->buf, path, err, errsz) != 0) return -1;
+    ed->lang = ate_lang_from_path(ed->buf.path);
+    ed->has_sel = false;
+    ed->anchor_line = ed->anchor_col = 0;
+    ed->cur_line = line;
+    ed->cur_col = col;
+    if (ed->cur_line >= ed->buf.count)
+        ed->cur_line = ed->buf.count ? ed->buf.count - 1 : 0;
+    clamp_pos(ed, &ed->cur_line, &ed->cur_col);
+    editor_invalidate_hl(ed);
+    update_scroll(ed);
+    ensure_cursor_visible(ed);
+    editor_redraw(ed);
+    editor_notify(ed);
+    return 0;
+}
+
 void ate_editor_focus_text(AteEditor *ed) {
     if (ed && ed->area) gtk_widget_grab_focus(ed->area);
 }

@@ -2,14 +2,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
+#include "core/fileio.h"
 #include "core/mesh.h"
 #include "core/status.h"
 #include "ui/editor.h"
 #include "ui/theme.h"
 
 #ifndef ATE_VERSION
-#define ATE_VERSION "0.2.0"
+#define ATE_VERSION "0.3.0"
 #endif
 
 typedef struct {
@@ -35,6 +37,16 @@ typedef struct {
     GtkWidget *status_pos;
     GtkWidget *status_dirty;
     GtkWidget *status_mesh;
+    GtkWidget *change_revealer;
+    GtkWidget *change_label;
+    GtkWidget *change_reload_btn;
+    GtkWidget *change_dismiss_btn;
+    GFileMonitor *monitor;
+    guint change_timer;
+    gint64 disk_mtime_sec;
+    gint64 disk_mtime_nsec;
+    goffset disk_size;
+    bool disk_exists;
     GtkWidget *find_revealer;
     GtkWidget *find_entry;
     GtkWidget *find_count;
@@ -173,13 +185,23 @@ static char *build_css(const AteTheme *t) {
         ".ate-menu-title { color: %s; font-size: 11px; font-weight: 600;"
         " padding: 4px 10px 2px; }\n"
         ".ate-menu-sep { background-color: %s; min-height: 1px;"
-        " margin: 4px 6px; }\n",
+        " margin: 4px 6px; }\n"
+        ".ate-change-bar { background-color: %s; color: %s;"
+        " border-bottom: 1px solid %s; padding: 5px 8px; font-size: 11px; }\n"
+        ".ate-change-bar label { color: %s; }\n"
+        ".ate-change-bar button { background-image: none;"
+        " background-color: %s; color: %s; border: 1px solid %s;"
+        " border-radius: 6px; box-shadow: none; padding: 4px 8px; }\n"
+        ".ate-change-bar button:hover { background-color: %s; }\n"
+        ".ate-change-bar button:disabled { opacity: 0.45; }\n",
         t->bg, t->fg, t->header_bg, t->fg, t->border, t->button_bg, t->fg,
         t->border, t->button_hover, t->fg, t->dim, t->bg, t->header_bg,
         t->border, t->bg, t->fg, t->border, t->button_bg, t->fg, t->border,
         t->button_hover, t->status_bg, t->status_fg, t->border, t->status_fg,
         t->dim, t->cursor, t->bg, t->border, t->dim, t->menu_bg, t->fg,
-        t->border, t->fg, t->button_hover, t->dim, t->border);
+        t->border, t->fg, t->button_hover, t->dim, t->border, t->header_bg,
+        t->fg, t->border, t->fg, t->button_bg, t->fg, t->border,
+        t->button_hover);
 }
 
 static void show_error(App *app, const char *msg) {
@@ -297,6 +319,208 @@ static void apply_theme(App *app, const AteTheme *theme) {
     schedule_status(app);
 }
 
+static void hide_change_bar(App *app) {
+    if (app && app->change_revealer)
+        gtk_revealer_set_reveal_child(GTK_REVEALER(app->change_revealer), FALSE);
+}
+
+static void show_change_bar(App *app, const char *msg, bool can_reload) {
+    if (!app || !app->change_revealer) return;
+    gtk_label_set_text(GTK_LABEL(app->change_label), msg ? msg : "");
+    if (app->change_reload_btn)
+        gtk_widget_set_sensitive(app->change_reload_btn, can_reload);
+    gtk_revealer_set_reveal_child(GTK_REVEALER(app->change_revealer), TRUE);
+}
+
+static bool stat_disk(const char *path, gint64 *sec, gint64 *nsec,
+                      goffset *size) {
+    if (!path || !path[0]) return false;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    if (sec) *sec = (gint64)st.st_mtim.tv_sec;
+    if (nsec) *nsec = (gint64)st.st_mtim.tv_nsec;
+    if (size) *size = (goffset)st.st_size;
+    return true;
+}
+
+static void watch_update_stamp(App *app) {
+    if (!app) return;
+    const char *path = app->ed ? ate_editor_path(app->ed) : NULL;
+    gint64 sec = 0, nsec = 0;
+    goffset size = 0;
+    bool exists = stat_disk(path, &sec, &nsec, &size);
+    app->disk_exists = exists;
+    app->disk_mtime_sec = exists ? sec : 0;
+    app->disk_mtime_nsec = exists ? nsec : 0;
+    app->disk_size = exists ? size : 0;
+}
+
+static void watch_disarm(App *app) {
+    if (!app) return;
+    if (app->change_timer) {
+        g_source_remove(app->change_timer);
+        app->change_timer = 0;
+    }
+    if (app->monitor) {
+        g_signal_handlers_disconnect_by_data(app->monitor, app);
+        g_file_monitor_cancel(app->monitor);
+        g_object_unref(app->monitor);
+        app->monitor = NULL;
+    }
+    app->disk_exists = false;
+    app->disk_mtime_sec = 0;
+    app->disk_mtime_nsec = 0;
+    app->disk_size = 0;
+    hide_change_bar(app);
+}
+
+static gboolean check_external_change(gpointer data) {
+    App *app = data;
+    app->change_timer = 0;
+    if (!app->ed) return G_SOURCE_REMOVE;
+    const char *path = ate_editor_path(app->ed);
+    if (!path || !path[0]) return G_SOURCE_REMOVE;
+    gint64 sec = 0, nsec = 0;
+    goffset size = 0;
+    bool exists = stat_disk(path, &sec, &nsec, &size);
+    if (!exists) {
+        if (!app->disk_exists) return G_SOURCE_REMOVE;
+        app->disk_exists = false;
+        app->disk_mtime_sec = 0;
+        app->disk_mtime_nsec = 0;
+        app->disk_size = 0;
+        show_change_bar(app,
+                        "File was removed on disk. Save to recreate it.", false);
+        return G_SOURCE_REMOVE;
+    }
+    if (app->disk_exists && sec == app->disk_mtime_sec &&
+        nsec == app->disk_mtime_nsec && size == app->disk_size)
+        return G_SOURCE_REMOVE;
+
+    char *disk_data = NULL;
+    size_t len = 0;
+    char err[256] = "";
+    if (ate_file_read(path, &disk_data, &len, err, sizeof err) != 0) {
+        app->disk_exists = true;
+        app->disk_mtime_sec = sec;
+        app->disk_mtime_nsec = nsec;
+        app->disk_size = size;
+        char *msg =
+            g_strdup_printf("File changed on disk, but could not be read: %s",
+                            err);
+        show_change_bar(app, msg, false);
+        g_free(msg);
+        return G_SOURCE_REMOVE;
+    }
+    bool utf8 = ate_utf8_valid(disk_data, len);
+    bool same = utf8 && ate_editor_matches_data(app->ed, disk_data, len);
+    free(disk_data);
+    app->disk_exists = true;
+    app->disk_mtime_sec = sec;
+    app->disk_mtime_nsec = nsec;
+    app->disk_size = size;
+    if (!utf8) {
+        show_change_bar(app,
+                        "File changed on disk (not UTF-8 text); reload skipped.",
+                        false);
+        return G_SOURCE_REMOVE;
+    }
+    if (same) {
+        hide_change_bar(app);
+        return G_SOURCE_REMOVE;
+    }
+    if (!ate_editor_modified(app->ed)) {
+        char rerr[512] = "";
+        if (ate_editor_reload(app->ed, rerr, sizeof rerr) == 0) {
+            hide_change_bar(app);
+        } else {
+            char *msg =
+                g_strdup_printf("Could not reload changed file:\n%s", rerr);
+            show_change_bar(app, msg, true);
+            g_free(msg);
+        }
+    } else {
+        show_change_bar(app,
+                        "File changed on disk. Reloading will discard your changes.",
+                        true);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void on_file_monitor_changed(GFileMonitor *mon, GFile *file,
+                                    GFile *other, GFileMonitorEvent ev,
+                                    gpointer data) {
+    (void)mon;
+    (void)file;
+    (void)other;
+    App *app = data;
+    if (!app) return;
+    if (ev == G_FILE_MONITOR_EVENT_PRE_UNMOUNT ||
+        ev == G_FILE_MONITOR_EVENT_UNMOUNTED)
+        return;
+    if (app->change_timer) g_source_remove(app->change_timer);
+    app->change_timer = g_timeout_add(220, check_external_change, app);
+}
+
+static void watch_arm(App *app, const char *path) {
+    if (!app) return;
+    watch_disarm(app);
+    if (!path || !path[0]) return;
+    watch_update_stamp(app);
+    GError *err = NULL;
+    GFile *file = g_file_new_for_path(path);
+    if (!file) return;
+    app->monitor = g_file_monitor_file(file, G_FILE_MONITOR_NONE, NULL, &err);
+    if (app->monitor)
+        g_signal_connect(app->monitor, "changed",
+                         G_CALLBACK(on_file_monitor_changed), app);
+    if (err) g_error_free(err);
+    g_object_unref(file);
+}
+
+static void on_change_reload_clicked(GtkButton *b, gpointer data) {
+    (void)b;
+    App *app = data;
+    if (!app || !app->ed) return;
+    const char *path = ate_editor_path(app->ed);
+    if (!path || !path[0]) return;
+    if (ate_editor_modified(app->ed)) {
+        GtkWidget *d = gtk_message_dialog_new(
+            GTK_WINDOW(app->window),
+            GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+            GTK_MESSAGE_WARNING, GTK_BUTTONS_NONE, "%s",
+            "Reload from disk and discard your unsaved changes?");
+        gtk_window_set_title(GTK_WINDOW(d), "ATLAS Edit");
+        gtk_dialog_add_button(GTK_DIALOG(d), "_Cancel", GTK_RESPONSE_CANCEL);
+        gtk_dialog_add_button(GTK_DIALOG(d), "_Reload", GTK_RESPONSE_ACCEPT);
+        gtk_dialog_set_default_response(GTK_DIALOG(d), GTK_RESPONSE_CANCEL);
+        int resp = gtk_dialog_run(GTK_DIALOG(d));
+        gtk_widget_destroy(d);
+        if (resp != GTK_RESPONSE_ACCEPT) return;
+    }
+    char err[512] = "";
+    if (ate_editor_reload(app->ed, err, sizeof err) != 0) {
+        char *msg = g_strdup_printf("Could not reload file:\n%s", err);
+        show_change_bar(app, msg, false);
+        g_free(msg);
+        return;
+    }
+    watch_update_stamp(app);
+    hide_change_bar(app);
+    update_ui(app);
+    schedule_status(app);
+    ate_editor_focus_text(app->ed);
+}
+
+static void on_change_dismiss_clicked(GtkButton *b, gpointer data) {
+    (void)b;
+    App *app = data;
+    if (!app) return;
+    watch_update_stamp(app);
+    hide_change_bar(app);
+    if (app->ed) ate_editor_focus_text(app->ed);
+}
+
 static bool confirm_discard(App *app);
 
 static bool save_as_dialog(App *app) {
@@ -331,6 +555,7 @@ static bool save_as_dialog(App *app) {
     }
     gtk_widget_destroy(d);
     if (ok) {
+        watch_arm(app, ate_editor_path(app->ed));
         update_ui(app);
         schedule_status(app);
     }
@@ -348,6 +573,7 @@ static bool save_current(App *app) {
         g_free(msg);
         return false;
     }
+    watch_arm(app, ate_editor_path(app->ed));
     update_ui(app);
     schedule_status(app);
     return true;
@@ -383,6 +609,7 @@ static bool open_path(App *app, const char *path) {
         g_free(msg);
         return false;
     }
+    watch_arm(app, ate_editor_path(app->ed));
     update_ui(app);
     schedule_status(app);
     return true;
@@ -428,6 +655,7 @@ static void on_new_clicked(GtkButton *b, gpointer data) {
     App *app = data;
     if (confirm_discard(app)) {
         ate_editor_new_document(app->ed);
+        watch_disarm(app);
         update_ui(app);
         schedule_status(app);
         ate_editor_focus_text(app->ed);
@@ -795,6 +1023,7 @@ static void on_destroy(GtkWidget *w, gpointer data) {
         g_source_remove(app->status_timer);
         app->status_timer = 0;
     }
+    watch_disarm(app);
     ate_status_remove();
     if (app->ed) {
         ate_editor_free(app->ed);
@@ -914,6 +1143,34 @@ static void build_window(App *app) {
 
     GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_add(GTK_CONTAINER(app->window), vbox);
+
+    app->change_revealer = gtk_revealer_new();
+    gtk_revealer_set_transition_type(GTK_REVEALER(app->change_revealer),
+                                     GTK_REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
+    gtk_revealer_set_transition_duration(GTK_REVEALER(app->change_revealer), 120);
+    gtk_revealer_set_reveal_child(GTK_REVEALER(app->change_revealer), FALSE);
+    GtkWidget *cbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_style_context_add_class(gtk_widget_get_style_context(cbar),
+                                "ate-change-bar");
+    app->change_label = gtk_label_new("");
+    gtk_label_set_ellipsize(GTK_LABEL(app->change_label), PANGO_ELLIPSIZE_END);
+    gtk_label_set_xalign(GTK_LABEL(app->change_label), 0.0f);
+    gtk_widget_set_hexpand(app->change_label, TRUE);
+    app->change_reload_btn = gtk_button_new_with_label("Reload");
+    gtk_widget_set_tooltip_text(app->change_reload_btn,
+                                "Reload the file from disk");
+    app->change_dismiss_btn = gtk_button_new_with_label("Dismiss");
+    gtk_widget_set_tooltip_text(app->change_dismiss_btn,
+                                "Keep the editor buffer and ignore this change");
+    g_signal_connect(app->change_reload_btn, "clicked",
+                     G_CALLBACK(on_change_reload_clicked), app);
+    g_signal_connect(app->change_dismiss_btn, "clicked",
+                     G_CALLBACK(on_change_dismiss_clicked), app);
+    gtk_box_pack_start(GTK_BOX(cbar), app->change_label, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(cbar), app->change_reload_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(cbar), app->change_dismiss_btn, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(app->change_revealer), cbar);
+    gtk_box_pack_start(GTK_BOX(vbox), app->change_revealer, FALSE, FALSE, 0);
 
     app->editor_widget = ate_editor_new(&app->ed, app->theme);
     gtk_widget_set_vexpand(app->editor_widget, TRUE);
@@ -1102,6 +1359,7 @@ int main(int argc, char **argv) {
     build_window(&app);
     gtk_widget_show_all(app.window);
     gtk_revealer_set_reveal_child(GTK_REVEALER(app.find_revealer), FALSE);
+    gtk_revealer_set_reveal_child(GTK_REVEALER(app.change_revealer), FALSE);
     refresh_mesh(&app);
     if (app.find_entry) {
         GtkWidget *parent = gtk_widget_get_parent(app.find_entry);
@@ -1113,6 +1371,7 @@ int main(int argc, char **argv) {
             open_path(&app, open_file);
         } else {
             ate_editor_new_document_path(app.ed, open_file);
+            watch_arm(&app, ate_editor_path(app.ed));
             update_ui(&app);
             schedule_status(&app);
         }

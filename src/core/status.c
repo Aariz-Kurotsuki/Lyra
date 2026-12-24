@@ -11,7 +11,7 @@
 #include <unistd.h>
 
 #ifndef ATE_VERSION
-#define ATE_VERSION "0.2.0"
+#define ATE_VERSION "0.3.0"
 #endif
 
 static char *dup_str(const char *s) {

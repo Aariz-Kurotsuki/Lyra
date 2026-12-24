@@ -13,7 +13,7 @@
 #include <unistd.h>
 
 #ifndef ATE_VERSION
-#define ATE_VERSION "0.2.0"
+#define ATE_VERSION "0.3.0"
 #endif
 
 #define ATE_MESH_STATUS_MAX (64 * 1024)
