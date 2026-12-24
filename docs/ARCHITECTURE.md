@@ -24,6 +24,17 @@ ATLAS Edit is split into a display-free core (`src/core`) and a GTK3/Cairo UI
   JavaScript, JSON, Markdown and Shell, selected from the file extension.
   Each line returns spans (byte ranges + token kind) and a carry-over state
   for multi-line block comments. No regex library.
+- **`search.c` / `search.h`** — line-aware literal search: `ate_search_count`
+  counts non-overlapping matches and `ate_search_replace_all` rebuilds the
+  whole buffer in memory and commits it as one undo record (marked
+  non-mergeable so the next typing run starts a fresh step). Invalid UTF-8
+  replacements are rejected before the buffer is touched.
+- **`mesh.c` / `mesh.h`** — passive, read-only reader for sibling contract-v1
+  status files (`atlas-terminal`, `atex`, `atfind`) under the cache root.
+  Reads are bounded to 64 KiB, parse a small JSON subset defensively, require
+  matching `node` and `present:true`, and treat dead pids as absent. Produces
+  a compact status-bar summary, multiline tooltip details, structured JSON
+  and the `--mesh` CLI output. Nothing is polled or spawned.
 - **`status.c` / `status.h`** — builds the contract-v1 JSON in memory and
   writes it with the atomic file writer to
   `<cache>/atlas-edit/status.json`. `--status --json` prints the file, or a
@@ -44,12 +55,18 @@ ATLAS Edit is split into a display-free core (`src/core`) and a GTK3/Cairo UI
   clipboard, undo/redo, line duplicate/delete, comment toggle); mouse
   handlers do click/drag/double/triple selection, middle-click paste and
   wheel/horizontal scrolling. A timer blinks the caret; it is only a UI
-  redraw and does no I/O. Clipboard paste is asynchronous via GTK.
-- **`main.c`** — CLI parsing, optional config, header bar, header menu,
-  find bar, status bar, dialogs (Open, Save As, Go to Line, About, error and
-  discard confirmation), drag-and-drop of `text/uri-list`, and the debounced
-  status writer. The status timer is replaced on each change; on shutdown a
-  pending timer is removed and the status file is deleted in `destroy`.
+  redraw and does no I/O. Clipboard paste is asynchronous via GTK. The editor
+  exposes match counting and single-step replace-all to the find bar; save
+  resolves the language before calling the buffer save so a path aliasing
+  `buf.path` cannot go stale.
+- **`main.c`** — CLI parsing (`--status`, `--mesh`, `--json`), optional
+  config, header bar, header menu, two-row find/replace bar with live match
+  count, status bar with optional constellation readout, dialogs (Open, Save
+  As, Go to Line, About, error and discard confirmation), drag-and-drop of
+  `text/uri-list`, and the debounced status writer. The mesh readout is
+  refreshed at startup and on window focus-in, never on a timer. The status
+  timer is replaced on each change; on shutdown a pending timer is removed and
+  the status file is deleted in `destroy`.
 
 ## Safety choices
 
@@ -61,6 +78,8 @@ ATLAS Edit is split into a display-free core (`src/core`) and a GTK3/Cairo UI
   unknown keys and clamps numeric ranges.
 - External programs are started with `g_spawn_async` using an argv vector and
   no shell.
+- Sibling status files are treated as untrusted input: bounded reads, no NUL
+  bytes, bounded JSON nesting, live-pid checks and fallback to absent.
 - No network access, telemetry, background daemons or polling of other
   processes.
 
@@ -69,4 +88,6 @@ ATLAS Edit is split into a display-free core (`src/core`) and a GTK3/Cairo UI
 `tests/test_core.c` covers buffer construction, editing, slicing, typing
 coalescing, undo/redo, UTF-8 validation and stepping, atomic save with CRLF,
 mode preservation, symlink handling, highlighter spans and multi-line state,
+literal search/count and single-step replace-all (including non-merging
+undo), constellation mesh parsing with malformed/dead-pid/present:false cases,
 and the status writer/reader.

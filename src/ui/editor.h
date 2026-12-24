@@ -46,6 +46,10 @@ void ate_editor_select_all(AteEditor *ed);
 void ate_editor_goto_line(AteEditor *ed, size_t line1);
 void ate_editor_find(AteEditor *ed, const char *needle, bool forward,
                      bool case_sensitive);
+size_t ate_editor_count_matches(const AteEditor *ed, const char *needle,
+                                bool case_sensitive);
+long ate_editor_replace_all(AteEditor *ed, const char *needle,
+                            const char *replacement, bool case_sensitive);
 void ate_editor_toggle_comment(AteEditor *ed);
 void ate_editor_duplicate_line(AteEditor *ed);
 void ate_editor_delete_line(AteEditor *ed);

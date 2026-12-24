@@ -1,13 +1,17 @@
 #include "core/buffer.h"
 #include "core/fileio.h"
 #include "core/highlight.h"
+#include "core/mesh.h"
+#include "core/search.h"
 #include "core/status.h"
 
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int checks = 0;
@@ -239,12 +243,244 @@ static void test_status(void) {
     rmdir(dir);
 }
 
+
+static void test_search(void) {
+    AteBuffer b;
+    ate_buffer_init(&b);
+    ate_buffer_set_text(&b, "alpha Beta alpha\nbeta ALPHA\nalpha", 33);
+    CHECK(!strcmp(b.lines[0].data, "alpha Beta alpha"));
+    CHECK(ate_search_count(&b, "alpha", true) == 3);
+    CHECK(ate_search_count(&b, "alpha", false) == 4);
+    CHECK(ate_search_count(&b, "beta", true) == 1);
+    CHECK(ate_search_count(&b, "beta", false) == 2);
+    CHECK(ate_search_count(&b, "", true) == 0);
+    CHECK(ate_search_count(&b, "nomatch", true) == 0);
+
+    /* Replace-all is one undo step and preserves unrelated text. */
+    char *before = ate_buffer_to_string(&b, NULL);
+    long n = ate_search_replace_all(&b, "alpha", "A", false);
+    CHECK(n == 4);
+    char *after = ate_buffer_to_string(&b, NULL);
+    CHECK(after && !strcmp(after, "A Beta A\nbeta A\nA"));
+    size_t uline = 99, ucol = 99;
+    CHECK(ate_buffer_undo(&b, &uline, &ucol));
+    char *undone = ate_buffer_to_string(&b, NULL);
+    CHECK(undone && before && !strcmp(undone, before));
+    CHECK(ate_buffer_redo(&b, NULL, NULL));
+    char *redone = ate_buffer_to_string(&b, NULL);
+    CHECK(redone && after && !strcmp(redone, after));
+    free(before);
+    free(after);
+    free(undone);
+    free(redone);
+
+    /* No match leaves the buffer untouched and adds no undo step. */
+    size_t steps_before = b.undo_count;
+    CHECK(ate_search_replace_all(&b, "zzz", "y", true) == 0);
+    CHECK(b.undo_count == steps_before);
+
+    /* Replacement containing the needle does not loop. */
+    ate_buffer_set_text(&b, "aaa", 3);
+    CHECK(ate_search_replace_all(&b, "a", "aa", true) == 3);
+    char *grown = ate_buffer_to_string(&b, NULL);
+    CHECK(grown && !strcmp(grown, "aaaaaa"));
+    free(grown);
+
+    /* Replace-all never merges with the next typing run. */
+    ate_buffer_set_text(&b, "x", 1);
+    CHECK(ate_search_replace_all(&b, "x", "y", true) == 1);
+    ate_buffer_replace(&b, 0, 0, 0, 0, "z", 1);
+    CHECK(ate_buffer_undo(&b, NULL, NULL));
+    char *sep = ate_buffer_to_string(&b, NULL);
+    CHECK(sep && !strcmp(sep, "y"));
+    free(sep);
+    CHECK(ate_buffer_undo(&b, NULL, NULL));
+    sep = ate_buffer_to_string(&b, NULL);
+    CHECK(sep && !strcmp(sep, "x"));
+    free(sep);
+
+    /* Non-overlapping matches; empty replacement deletes. */
+    ate_buffer_set_text(&b, "aaaa", 4);
+    CHECK(ate_search_count(&b, "aa", true) == 2);
+    CHECK(ate_search_replace_all(&b, "aa", "", true) == 2);
+    char *empty = ate_buffer_to_string(&b, NULL);
+    CHECK(empty && !strcmp(empty, ""));
+    free(empty);
+
+    /* Multi-line replacement and single-line whole-file undo. */
+    ate_buffer_set_text(&b, "one\ntwo\nthree", 13);
+    CHECK(ate_search_replace_all(&b, "two", "2\n2b", true) == 1);
+    char *multi = ate_buffer_to_string(&b, NULL);
+    CHECK(multi && !strcmp(multi, "one\n2\n2b\nthree"));
+    free(multi);
+    CHECK(ate_buffer_undo(&b, NULL, NULL));
+    char *back = ate_buffer_to_string(&b, NULL);
+    CHECK(back && !strcmp(back, "one\ntwo\nthree"));
+    free(back);
+
+    /* Invalid UTF-8 replacement is rejected without changing the buffer. */
+    ate_buffer_set_text(&b, "x", 1);
+    CHECK(ate_search_replace_all(&b, "x", "\xFF", true) == -1);
+    CHECK(b.count == 1 && !strcmp(b.lines[0].data, "x"));
+    CHECK(ate_search_replace_all(&b, "x", NULL, true) == 1);
+    CHECK(b.count == 1 && b.lines[0].len == 0);
+    ate_buffer_free(&b);
+}
+
+
+static void write_text_file(const char *path, const char *data) {
+    FILE *f = fopen(path, "w");
+    if (f) {
+        fputs(data, f);
+        fclose(f);
+    }
+}
+
+static void test_mesh(void) {
+    char tmpl[] = "/tmp/atlas-edit-mesh-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+    if (!dir) return;
+    char sub[512], path[600], json[1024];
+    long self = (long)getpid();
+    snprintf(sub, sizeof sub, "%s/atlas-terminal", dir);
+    CHECK(mkdir(sub, 0700) == 0);
+    snprintf(path, sizeof path, "%s/status.json", sub);
+    snprintf(json, sizeof json,
+             "{\"node\":\"atlas-terminal\",\"contract\":1,"
+             "\"version\":\"0.1.0\",\"present\":true,\"pid\":%ld,"
+             "\"updated\":1700000000,\"windows\":2,"
+             "\"cwd\":\"/home/test/project\",\"branch\":\"main\","
+             "\"theme\":\"nord\",\"opacity\":0.9}",
+             self);
+    write_text_file(path, json);
+    snprintf(sub, sizeof sub, "%s/atex", dir);
+    CHECK(mkdir(sub, 0700) == 0);
+    snprintf(path, sizeof path, "%s/status.json", sub);
+    snprintf(json, sizeof json,
+             "{\"node\":\"atex\",\"contract\":1,\"version\":\"0.1.0\","
+             "\"present\":true,\"pid\":%ld,\"cwd\":\"/home/test/docs\","
+             "\"atfind_present\":true}",
+             self);
+    write_text_file(path, json);
+    snprintf(sub, sizeof sub, "%s/atfind", dir);
+    CHECK(mkdir(sub, 0700) == 0);
+    snprintf(path, sizeof path, "%s/status.json", sub);
+    write_text_file(path,
+                    "{\"node\":\"atfind\",\"contract\":1,"
+                    "\"version\":\"0.8.0\",\"present\":true,"
+                    "\"entries\":1728748,\"root\":\"/home/test\"}");
+
+    AteMesh m;
+    ate_mesh_load_root(&m, dir);
+    const AteMeshNode *t = &m.node[ATE_MESH_TERMINAL];
+    CHECK(t->present && t->pid == self);
+    CHECK(!strcmp(t->cwd, "/home/test/project"));
+    CHECK(!strcmp(t->theme, "nord"));
+    CHECK(!strcmp(t->branch, "main"));
+    CHECK(!strcmp(t->version, "0.1.0"));
+    CHECK(t->updated == 1700000000L);
+    const AteMeshNode *x = &m.node[ATE_MESH_ATEX];
+    CHECK(x->present && !strcmp(x->cwd, "/home/test/docs"));
+    const AteMeshNode *f = &m.node[ATE_MESH_ATFIND];
+    CHECK(f->present && f->entries == 1728748ULL);
+    CHECK(!strcmp(f->root, "/home/test"));
+    CHECK(!strcmp(ate_mesh_node_id(ATE_MESH_ATFIND), "atfind"));
+
+    char *summary = ate_mesh_summary(&m);
+    CHECK(summary && strstr(summary, "Terminal"));
+    CHECK(summary && strstr(summary, "project"));
+    CHECK(summary && strstr(summary, "(nord)"));
+    CHECK(summary && strstr(summary, "ATEX"));
+    CHECK(summary && strstr(summary, "AT-Find"));
+    CHECK(summary && strstr(summary, "1.7M files"));
+    free(summary);
+    char *details = ate_mesh_details(&m);
+    CHECK(details && strstr(details, "ATLAS Terminal"));
+    CHECK(details && strstr(details, "branch main"));
+    CHECK(details && strstr(details, "ATEX"));
+    CHECK(details && strstr(details, "1728748 files indexed"));
+    free(details);
+    char *js = ate_mesh_json(&m);
+    CHECK(js && strstr(js, "\"node\":\"atlas-edit\""));
+    CHECK(js && strstr(js, "\"atlas-terminal\":{\"present\":true"));
+    CHECK(js && strstr(js, "\"entries\":1728748"));
+    free(js);
+
+    /* Dead pid marks interactive nodes absent; AT-Find has no pid. */
+    pid_t child = fork();
+    if (child == 0) _exit(0);
+    if (child > 0) {
+        int st = 0;
+        waitpid(child, &st, 0);
+        snprintf(sub, sizeof sub, "%s/atlas-terminal", dir);
+        snprintf(path, sizeof path, "%s/status.json", sub);
+        snprintf(json, sizeof json,
+                 "{\"node\":\"atlas-terminal\",\"present\":true,"
+                 "\"pid\":%ld,\"cwd\":\"/x\"}",
+                 (long)child);
+        write_text_file(path, json);
+        ate_mesh_load_root(&m, dir);
+        CHECK(!m.node[ATE_MESH_TERMINAL].present);
+        CHECK(m.node[ATE_MESH_ATEX].present);
+        CHECK(m.node[ATE_MESH_ATFIND].present);
+    }
+
+    /* Malformed JSON, wrong node id, present:false and missing pid fail
+     * closed without touching other nodes. */
+    snprintf(sub, sizeof sub, "%s/atlas-terminal", dir);
+    snprintf(path, sizeof path, "%s/status.json", sub);
+    write_text_file(path, "{\"node\":\"atex\",\"present\":true}");
+    snprintf(sub, sizeof sub, "%s/atex", dir);
+    snprintf(path, sizeof path, "%s/status.json", sub);
+    write_text_file(path, "not json {");
+    snprintf(sub, sizeof sub, "%s/atfind", dir);
+    snprintf(path, sizeof path, "%s/status.json", sub);
+    write_text_file(path, "{\"node\":\"atfind\",\"present\":false}");
+    ate_mesh_load_root(&m, dir);
+    CHECK(!m.node[ATE_MESH_TERMINAL].present);
+    CHECK(!m.node[ATE_MESH_ATEX].present);
+    CHECK(!m.node[ATE_MESH_ATFIND].present);
+    CHECK(ate_mesh_summary(&m) == NULL);
+    CHECK(ate_mesh_details(&m) == NULL);
+
+    /* Empty cache root yields absent nodes and valid JSON. */
+    char tmpl2[] = "/tmp/atlas-edit-mesh2-XXXXXX";
+    char *dir2 = mkdtemp(tmpl2);
+    CHECK(dir2 != NULL);
+    if (dir2) {
+        ate_mesh_load_root(&m, dir2);
+        CHECK(!m.node[ATE_MESH_TERMINAL].present);
+        CHECK(!m.node[ATE_MESH_ATEX].present);
+        CHECK(!m.node[ATE_MESH_ATFIND].present);
+        char *empty = ate_mesh_json(&m);
+        CHECK(empty && strstr(empty, "\"atlas-terminal\":{\"present\":false}"));
+        free(empty);
+        rmdir(dir2);
+    }
+    snprintf(path, sizeof path, "%s/atex/status.json", dir);
+    unlink(path);
+    snprintf(path, sizeof path, "%s/atlas-terminal/status.json", dir);
+    unlink(path);
+    snprintf(path, sizeof path, "%s/atfind/status.json", dir);
+    unlink(path);
+    snprintf(path, sizeof path, "%s/atex", dir);
+    rmdir(path);
+    snprintf(path, sizeof path, "%s/atlas-terminal", dir);
+    rmdir(path);
+    snprintf(path, sizeof path, "%s/atfind", dir);
+    rmdir(path);
+    rmdir(dir);
+}
+
 int main(void) {
     test_buffer_editing();
     test_utf8();
     test_file_io();
     test_highlight();
     test_status();
+    test_search();
+    test_mesh();
     printf("atlas-edit core tests: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

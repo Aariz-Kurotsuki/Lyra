@@ -1,6 +1,7 @@
 #include "ui/editor.h"
 
 #include "core/highlight.h"
+#include "core/search.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1082,6 +1083,30 @@ void ate_editor_find(AteEditor *ed, const char *needle, bool forward,
     }
 }
 
+size_t ate_editor_count_matches(const AteEditor *ed, const char *needle,
+                                bool case_sensitive) {
+    if (!ed) return 0;
+    return ate_search_count(&ed->buf, needle, case_sensitive);
+}
+
+long ate_editor_replace_all(AteEditor *ed, const char *needle,
+                            const char *replacement, bool case_sensitive) {
+    if (!ed) return -1;
+    long replaced = ate_search_replace_all(&ed->buf, needle, replacement,
+                                           case_sensitive);
+    if (replaced <= 0) return replaced;
+    ed->has_sel = false;
+    editor_invalidate_hl(ed);
+    if (ed->cur_line >= ed->buf.count && ed->buf.count > 0)
+        ed->cur_line = ed->buf.count - 1;
+    clamp_pos(ed, &ed->cur_line, &ed->cur_col);
+    ensure_cursor_visible(ed);
+    update_scroll(ed);
+    editor_redraw(ed);
+    editor_notify(ed);
+    return replaced;
+}
+
 void ate_editor_toggle_comment(AteEditor *ed) {
     if (!ed || ed->buf.count == 0) return;
     const char *prefix = (ed->lang == ATE_LANG_C || ed->lang == ATE_LANG_JS ||
@@ -1640,8 +1665,11 @@ void ate_editor_new_document(AteEditor *ed) {
 
 bool ate_editor_save(AteEditor *ed, const char *path, char *err, size_t errsz) {
     if (!ed || !path) return false;
+    /* Resolve the language before saving: path may alias ed->buf.path, which
+     * ate_buffer_save replaces before returning. */
+    AteLang lang = ate_lang_from_path(path);
     if (ate_buffer_save(&ed->buf, path, err, errsz) != 0) return false;
-    ed->lang = ate_lang_from_path(path);
+    ed->lang = lang;
     editor_invalidate_hl(ed);
     editor_redraw(ed);
     editor_notify(ed);

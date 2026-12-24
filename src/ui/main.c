@@ -3,12 +3,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "core/mesh.h"
 #include "core/status.h"
 #include "ui/editor.h"
 #include "ui/theme.h"
 
 #ifndef ATE_VERSION
-#define ATE_VERSION "0.1.0"
+#define ATE_VERSION "0.2.0"
 #endif
 
 typedef struct {
@@ -33,11 +34,17 @@ typedef struct {
     GtkWidget *status_theme;
     GtkWidget *status_pos;
     GtkWidget *status_dirty;
+    GtkWidget *status_mesh;
     GtkWidget *find_revealer;
     GtkWidget *find_entry;
+    GtkWidget *find_count;
     GtkWidget *find_case;
+    GtkWidget *replace_entry;
+    GtkWidget *replace_all_btn;
     GtkWidget *theme_btns[16];
     guint status_timer;
+    bool suppress_find_ui;
+    bool find_note;
 } App;
 
 static char *trim_inplace(char *s) {
@@ -266,10 +273,16 @@ static void schedule_status(App *app) {
     app->status_timer = g_timeout_add(180, status_timer_cb, app);
 }
 
+static void update_find_count(App *app);
+
 static void on_editor_changed(void *data) {
     App *app = data;
     update_ui(app);
     schedule_status(app);
+    if (!app->suppress_find_ui) {
+        app->find_note = false;
+        update_find_count(app);
+    }
 }
 
 static void apply_theme(App *app, const AteTheme *theme) {
@@ -434,6 +447,25 @@ static void on_save_clicked(GtkButton *b, gpointer data) {
     ate_editor_focus_text(app->ed);
 }
 
+static void update_find_count(App *app) {
+    if (!app || !app->find_count || !app->find_revealer || !app->ed) return;
+    if (!gtk_revealer_get_reveal_child(GTK_REVEALER(app->find_revealer)))
+        return;
+    const char *needle = gtk_entry_get_text(GTK_ENTRY(app->find_entry));
+    if (!needle || !needle[0]) {
+        gtk_label_set_text(GTK_LABEL(app->find_count), "");
+        return;
+    }
+    bool cs = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(app->find_case));
+    size_t matches = ate_editor_count_matches(app->ed, needle, cs);
+    char buf[48];
+    if (matches == 1)
+        snprintf(buf, sizeof buf, "1 match");
+    else
+        snprintf(buf, sizeof buf, "%zu matches", matches);
+    gtk_label_set_text(GTK_LABEL(app->find_count), buf);
+}
+
 static void find_do(App *app, bool forward) {
     const char *needle = gtk_entry_get_text(GTK_ENTRY(app->find_entry));
     bool cs = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(app->find_case));
@@ -451,6 +483,11 @@ static void on_find_prev(GtkWidget *w, gpointer data) {
     (void)w;
     find_do(data, false);
 }
+static void on_replace_changed(GtkEditable *e, gpointer data) {
+    (void)e;
+    App *app = data;
+    app->find_note = false;
+}
 static gboolean on_find_key(GtkWidget *w, GdkEventKey *ev, gpointer data) {
     (void)w;
     if ((ev->keyval == GDK_KEY_Return || ev->keyval == GDK_KEY_KP_Enter) &&
@@ -464,6 +501,8 @@ static gboolean on_find_key(GtkWidget *w, GdkEventKey *ev, gpointer data) {
 static void on_find_changed(GtkEditable *e, gpointer data) {
     (void)e;
     App *app = data;
+    app->find_note = false;
+    update_find_count(app);
     if (!app->find_revealer ||
         !gtk_revealer_get_reveal_child(GTK_REVEALER(app->find_revealer)))
         return;
@@ -472,14 +511,56 @@ static void on_find_changed(GtkEditable *e, gpointer data) {
     bool cs = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(app->find_case));
     ate_editor_find(app->ed, needle, true, cs);
 }
+static void on_find_case_toggled(GtkToggleButton *b, gpointer data) {
+    (void)b;
+    App *app = data;
+    app->find_note = false;
+    update_find_count(app);
+}
+static void on_replace_all(GtkWidget *w, gpointer data) {
+    (void)w;
+    App *app = data;
+    if (!app || !app->ed) return;
+    const char *needle = gtk_entry_get_text(GTK_ENTRY(app->find_entry));
+    const char *repl =
+        app->replace_entry ? gtk_entry_get_text(GTK_ENTRY(app->replace_entry))
+                           : "";
+    if (!needle || !needle[0]) {
+        gtk_widget_grab_focus(app->find_entry);
+        return;
+    }
+    bool cs = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(app->find_case));
+    app->suppress_find_ui = true;
+    app->find_note = false;
+    long replaced =
+        ate_editor_replace_all(app->ed, needle, repl ? repl : "", cs);
+    app->suppress_find_ui = false;
+    char buf[64];
+    if (replaced < 0)
+        snprintf(buf, sizeof buf, "Replace failed");
+    else if (replaced == 0)
+        snprintf(buf, sizeof buf, "No matches");
+    else if (replaced == 1)
+        snprintf(buf, sizeof buf, "Replaced 1 match");
+    else
+        snprintf(buf, sizeof buf, "Replaced %ld matches", replaced);
+    gtk_label_set_text(GTK_LABEL(app->find_count), buf);
+    app->find_note = true;
+}
+static void on_replace_entry_activate(GtkEntry *e, gpointer data) {
+    (void)e;
+    on_replace_all(NULL, data);
+}
 static void on_find_close(GtkButton *b, gpointer data) {
     (void)b;
     App *app = data;
+    app->find_note = false;
     gtk_revealer_set_reveal_child(GTK_REVEALER(app->find_revealer), FALSE);
     ate_editor_focus_text(app->ed);
 }
 static void show_find(App *app) {
     if (!app) return;
+    app->find_note = false;
     gtk_revealer_set_reveal_child(GTK_REVEALER(app->find_revealer), TRUE);
     char *sel = NULL;
     size_t len = 0;
@@ -488,8 +569,18 @@ static void show_find(App *app) {
         gtk_entry_set_text(GTK_ENTRY(app->find_entry), sel);
     }
     free(sel);
+    update_find_count(app);
     gtk_widget_grab_focus(app->find_entry);
     gtk_editable_select_region(GTK_EDITABLE(app->find_entry), 0, -1);
+}
+
+static void show_replace(App *app) {
+    if (!app) return;
+    show_find(app);
+    if (app->replace_entry) {
+        gtk_widget_grab_focus(app->replace_entry);
+        gtk_editable_select_region(GTK_EDITABLE(app->replace_entry), 0, -1);
+    }
 }
 
 static void goto_line_dialog(App *app) {
@@ -557,6 +648,8 @@ static void popover_action(GtkButton *b, gpointer data);
 static void menu_action(App *app, const char *id) {
     if (!strcmp(id, "find"))
         show_find(app);
+    else if (!strcmp(id, "replace"))
+        show_replace(app);
     else if (!strcmp(id, "goto"))
         goto_line_dialog(app);
     else if (!strcmp(id, "terminal"))
@@ -625,6 +718,7 @@ static GtkWidget *build_popover(App *app) {
     gtk_box_pack_start(GTK_BOX(box), sep, FALSE, FALSE, 2);
     menu_button(app, box, "Save As…", "saveas");
     menu_button(app, box, "Find…", "find");
+    menu_button(app, box, "Replace…", "replace");
     menu_button(app, box, "Go to Line…", "goto");
     menu_button(app, box, "Toggle Comment", "comment");
     menu_button(app, box, "Duplicate Line", "duplicate");
@@ -661,6 +755,10 @@ static gboolean on_window_key(GtkWidget *w, GdkEventKey *ev, gpointer data) {
         case GDK_KEY_f:
         case GDK_KEY_F:
             show_find(app);
+            return TRUE;
+        case GDK_KEY_h:
+        case GDK_KEY_H:
+            show_replace(app);
             return TRUE;
         case GDK_KEY_g:
         case GDK_KEY_G:
@@ -728,6 +826,33 @@ static void on_drag_received(GtkWidget *w, GdkDragContext *ctx, gint x, gint y,
     g_strfreev(uris);
 }
 
+static void refresh_mesh(App *app) {
+    if (!app || !app->status_mesh) return;
+    AteMesh mesh;
+    ate_mesh_load(&mesh);
+    char *summary = ate_mesh_summary(&mesh);
+    char *details = ate_mesh_details(&mesh);
+    if (summary && summary[0]) {
+        gtk_label_set_text(GTK_LABEL(app->status_mesh), summary);
+        gtk_widget_set_tooltip_text(app->status_mesh,
+                                    details ? details : "ATLAS constellation");
+        gtk_widget_set_visible(app->status_mesh, TRUE);
+    } else {
+        gtk_label_set_text(GTK_LABEL(app->status_mesh), "");
+        gtk_widget_set_tooltip_text(app->status_mesh, NULL);
+        gtk_widget_set_visible(app->status_mesh, FALSE);
+    }
+    free(summary);
+    free(details);
+}
+
+static gboolean on_window_focus(GtkWidget *w, GdkEvent *ev, gpointer data) {
+    (void)w;
+    (void)ev;
+    refresh_mesh(data);
+    return FALSE;
+}
+
 static void build_window(App *app) {
     app->window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_style_context_add_class(gtk_widget_get_style_context(app->window),
@@ -740,6 +865,8 @@ static void build_window(App *app) {
                      app);
     g_signal_connect(app->window, "destroy", G_CALLBACK(on_destroy), app);
     g_signal_connect(app->window, "key-press-event", G_CALLBACK(on_window_key),
+                     app);
+    g_signal_connect(app->window, "focus-in-event", G_CALLBACK(on_window_focus),
                      app);
 
     GtkWidget *hb = gtk_header_bar_new();
@@ -797,31 +924,60 @@ static void build_window(App *app) {
                                      GTK_REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
     gtk_revealer_set_transition_duration(GTK_REVEALER(app->find_revealer), 120);
     gtk_revealer_set_reveal_child(GTK_REVEALER(app->find_revealer), FALSE);
-    GtkWidget *fbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *fbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
     gtk_style_context_add_class(gtk_widget_get_style_context(fbox),
                                 "ate-find-bar");
+    GtkWidget *frow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *rrow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     app->find_entry = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(app->find_entry), "Find in file");
     gtk_entry_set_width_chars(GTK_ENTRY(app->find_entry), 28);
     g_signal_connect(app->find_entry, "activate", G_CALLBACK(on_find_next), app);
     g_signal_connect(app->find_entry, "key-press-event", G_CALLBACK(on_find_key), app);
     g_signal_connect(app->find_entry, "changed", G_CALLBACK(on_find_changed), app);
+    app->find_count = gtk_label_new("");
+    gtk_widget_set_size_request(app->find_count, 92, -1);
+    gtk_style_context_add_class(gtk_widget_get_style_context(app->find_count),
+                                "ate-dim");
     app->find_case = gtk_toggle_button_new_with_label("Aa");
     gtk_widget_set_tooltip_text(app->find_case, "Match case");
+    g_signal_connect(app->find_case, "toggled",
+                     G_CALLBACK(on_find_case_toggled), app);
     GtkWidget *prev_btn = gtk_button_new_from_icon_name(
         "go-up-symbolic", GTK_ICON_SIZE_BUTTON);
     GtkWidget *next_btn = gtk_button_new_from_icon_name(
         "go-down-symbolic", GTK_ICON_SIZE_BUTTON);
     GtkWidget *close_btn = gtk_button_new_from_icon_name(
         "window-close-symbolic", GTK_ICON_SIZE_BUTTON);
+    gtk_widget_set_tooltip_text(prev_btn, "Previous match (Shift+Enter)");
+    gtk_widget_set_tooltip_text(next_btn, "Next match (Enter)");
+    gtk_widget_set_tooltip_text(close_btn, "Close (Esc)");
     g_signal_connect(prev_btn, "clicked", G_CALLBACK(on_find_prev), app);
     g_signal_connect(next_btn, "clicked", G_CALLBACK(on_find_next), app);
     g_signal_connect(close_btn, "clicked", G_CALLBACK(on_find_close), app);
-    gtk_box_pack_start(GTK_BOX(fbox), app->find_entry, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(fbox), app->find_case, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(fbox), prev_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(fbox), next_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(fbox), close_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(frow), app->find_entry, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(frow), app->find_count, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(frow), app->find_case, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(frow), prev_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(frow), next_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(frow), close_btn, FALSE, FALSE, 0);
+    app->replace_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(app->replace_entry),
+                                   "Replace with");
+    gtk_entry_set_width_chars(GTK_ENTRY(app->replace_entry), 28);
+    g_signal_connect(app->replace_entry, "activate",
+                     G_CALLBACK(on_replace_entry_activate), app);
+    g_signal_connect(app->replace_entry, "changed",
+                     G_CALLBACK(on_replace_changed), app);
+    app->replace_all_btn = gtk_button_new_with_label("Replace All");
+    gtk_widget_set_tooltip_text(app->replace_all_btn,
+                                "Replace every literal match (one undo step)");
+    g_signal_connect(app->replace_all_btn, "clicked",
+                     G_CALLBACK(on_replace_all), app);
+    gtk_box_pack_start(GTK_BOX(rrow), app->replace_entry, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(rrow), app->replace_all_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(fbox), frow, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(fbox), rrow, FALSE, FALSE, 0);
     gtk_container_add(GTK_CONTAINER(app->find_revealer), fbox);
     gtk_box_pack_start(GTK_BOX(vbox), app->find_revealer, FALSE, FALSE, 0);
 
@@ -831,12 +987,21 @@ static void build_window(App *app) {
     app->status_theme = gtk_label_new(app->theme->name);
     gtk_style_context_add_class(gtk_widget_get_style_context(app->status_theme),
                                 "ate-dim");
+    app->status_mesh = gtk_label_new("");
+    gtk_label_set_ellipsize(GTK_LABEL(app->status_mesh), PANGO_ELLIPSIZE_END);
+    gtk_label_set_max_width_chars(GTK_LABEL(app->status_mesh), 72);
+    gtk_widget_set_halign(app->status_mesh, GTK_ALIGN_START);
+    gtk_widget_set_no_show_all(app->status_mesh, TRUE);
+    gtk_widget_show(app->status_mesh);
+    gtk_style_context_add_class(gtk_widget_get_style_context(app->status_mesh),
+                                "ate-dim");
     app->status_pos = gtk_label_new("Ln 1, Col 1");
     app->status_dirty = gtk_label_new("Saved");
     GtkWidget *enc = gtk_label_new("UTF-8");
     gtk_style_context_add_class(gtk_widget_get_style_context(enc), "ate-dim");
     gtk_box_pack_start(GTK_BOX(status), app->status_lang, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(status), app->status_theme, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(status), app->status_mesh, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(status), app->status_dirty, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(status), enc, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(status), app->status_pos, FALSE, FALSE, 0);
@@ -862,6 +1027,7 @@ static void print_usage(const char *prog) {
            "  --theme NAME       use a theme (blue-rose, rose, midnight, nord, paper)\n"
            "  --line N           jump to line N after opening\n"
            "  --status [--json]  print the published ATLAS status JSON\n"
+           "  --mesh [--json]    print sibling ATLAS constellation nodes\n"
            "  --version          print version\n"
            "  --help             show this help\n",
            ATE_VERSION, prog);
@@ -872,6 +1038,8 @@ int main(int argc, char **argv) {
     const char *open_file = NULL;
     long goto_line = 0;
     bool status_mode = false;
+    bool mesh_mode = false;
+    bool json_mode = false;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--version")) {
@@ -886,7 +1054,14 @@ int main(int argc, char **argv) {
             status_mode = true;
             continue;
         }
-        if (!strcmp(a, "--json")) continue;
+        if (!strcmp(a, "--mesh")) {
+            mesh_mode = true;
+            continue;
+        }
+        if (!strcmp(a, "--json")) {
+            json_mode = true;
+            continue;
+        }
         if (!strcmp(a, "--theme") && i + 1 < argc) {
             theme_override = argv[++i];
             continue;
@@ -907,6 +1082,7 @@ int main(int argc, char **argv) {
         open_file = a;
     }
     if (status_mode) return ate_status_print_json();
+    if (mesh_mode) return ate_mesh_print(json_mode);
     if (!gtk_init_check(NULL, NULL)) {
         fprintf(stderr, "atlas-edit: cannot open display\n");
         return 1;
@@ -926,6 +1102,7 @@ int main(int argc, char **argv) {
     build_window(&app);
     gtk_widget_show_all(app.window);
     gtk_revealer_set_reveal_child(GTK_REVEALER(app.find_revealer), FALSE);
+    refresh_mesh(&app);
     if (app.find_entry) {
         GtkWidget *parent = gtk_widget_get_parent(app.find_entry);
         (void)parent;
