@@ -1,0 +1,4 @@
+/atlas-edit
+/tests/test_core
+*.o
+*.core

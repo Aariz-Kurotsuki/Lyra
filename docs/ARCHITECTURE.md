@@ -1,0 +1,72 @@
+# ATLAS Edit architecture
+
+ATLAS Edit is split into a display-free core (`src/core`) and a GTK3/Cairo UI
+(`src/ui`). The core links and tests without GTK.
+
+## Core
+
+- **`buffer.c` / `buffer.h`** — `AteBuffer` stores a file as an array of
+  `AteLine` byte strings with no embedded newlines, keeping a trailing empty
+  line when the file ends with a newline. CRLF files are detected on load and
+  saved back as CRLF; pasted CRLF is normalized to LF. Positions are byte
+  offsets at UTF-8 boundaries. `ate_buffer_replace` stores snapshot undo
+  records (old and new line blocks, cursor before/after), capped at 512
+  steps. Plain single-line insertions that continue the previous typing run
+  are merged into the same undo record; undo/redo marks a record non-mergeable
+  so new typing after a jump starts a fresh step. Undo history is cleared on
+  load and on `ate_buffer_set_text`.
+- **`fileio.c` / `fileio.h`** — guarded reads reject directories and size
+  buffers from `fstat` when possible. `ate_file_write_atomic` resolves
+  symlinks with `realpath`, copies the existing mode (new files get `0644`),
+  writes a `mkstemp` file in the target directory, `fsync`s it and renames it
+  over the target. Errors are reported with the path and `strerror`.
+- **`highlight.c` / `highlight.h`** — small line tokenizers for C, Python,
+  JavaScript, JSON, Markdown and Shell, selected from the file extension.
+  Each line returns spans (byte ranges + token kind) and a carry-over state
+  for multi-line block comments. No regex library.
+- **`status.c` / `status.h`** — builds the contract-v1 JSON in memory and
+  writes it with the atomic file writer to
+  `<cache>/atlas-edit/status.json`. `--status --json` prints the file, or a
+  minimal `present:false` object. `ate_status_remove` deletes it on exit.
+
+## UI
+
+- **`theme.c` / `theme.h`** — five palettes (window, header, gutter, status
+  bar, selection, cursor and nine token colours) plus the token enum's colour
+  slots. Theme changes regenerate the small GTK CSS provider used by the
+  window.
+- **`editor.c` / `editor.h`** — the editing widget. It is a `GtkDrawingArea`
+  plus a thin vertical scrollbar. `on_draw` paints the background, current
+  line, gutter, selection rectangles, token-coloured lines through a single
+  `PangoLayout`, and the caret; only visible lines are laid out. Highlight
+  state is cached per line and invalidated on edits. Input is handled in
+  `handle_key` (movement, selection, Tab indentation, auto-indent Enter,
+  clipboard, undo/redo, line duplicate/delete, comment toggle); mouse
+  handlers do click/drag/double/triple selection, middle-click paste and
+  wheel/horizontal scrolling. A timer blinks the caret; it is only a UI
+  redraw and does no I/O. Clipboard paste is asynchronous via GTK.
+- **`main.c`** — CLI parsing, optional config, header bar, header menu,
+  find bar, status bar, dialogs (Open, Save As, Go to Line, About, error and
+  discard confirmation), drag-and-drop of `text/uri-list`, and the debounced
+  status writer. The status timer is replaced on each change; on shutdown a
+  pending timer is removed and the status file is deleted in `destroy`.
+
+## Safety choices
+
+- Invalid UTF-8, NUL bytes and directories are rejected at the core boundary;
+  UI operations never call `ate_buffer_replace` with unvalidated text.
+- All allocations and file operations check failures. Undo coalescing rolls
+  back the record on allocation failure.
+- Config parsing is line-based, trims whitespace and comments, ignores
+  unknown keys and clamps numeric ranges.
+- External programs are started with `g_spawn_async` using an argv vector and
+  no shell.
+- No network access, telemetry, background daemons or polling of other
+  processes.
+
+## Tests
+
+`tests/test_core.c` covers buffer construction, editing, slicing, typing
+coalescing, undo/redo, UTF-8 validation and stepping, atomic save with CRLF,
+mode preservation, symlink handling, highlighter spans and multi-line state,
+and the status writer/reader.
