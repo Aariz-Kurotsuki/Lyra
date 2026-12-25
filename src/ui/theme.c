@@ -2,19 +2,33 @@
 
 #include <string.h>
 
+/* Lyra is dark-only by design: dark surfaces avoid contrast and focus
+ * regressions in the custom Cairo editor, panel and dialog styling. */
 static const AteTheme themes[] = {
-    {"blue-rose", "Blue Rose",
-     "#f8fbff", "#e7eef9", "#1f2a3d", "#5e6f88",
-     "#bdd6f7", "#1f2a3d", "#edf4ff", "#467ed8", "#bfcfe4",
-     "#e7eef9", "#e7eef9", "#1f2a3d", "#e2eaf6", "#d5e3f7", "#f8fbff",
-     {"#365fbf", "#2b7896", "#2f7d5b", "#8a9ab1", "#a35a2a",
-      "#7a4fbf", "#2c63c7", "#2f6fd0", "#6b7f99"}},
-    {"rose", "Rose",
-     "#fff8fa", "#f2e5ea", "#3a2430", "#7a5c68",
-     "#eebfd0", "#3a2430", "#f9eaf0", "#d9467a", "#d9bfc9",
-     "#f2e5ea", "#efe1e7", "#3a2430", "#f6dfe7", "#efd0dc", "#fff8fa",
-     {"#b43368", "#9c4f73", "#2f7d6b", "#b69aa8", "#b06a3e",
-      "#8f4fa8", "#c02f66", "#2f6fbf", "#7a5c68"}},
+    {"black-blue", "Black · Blue",
+     "#050505", "#0a0a0a", "#f5f5f5", "#8c8c8c",
+     "#1e3a5f", "#ffffff", "#10151d", "#60a5fa", "#2a2a2a",
+     "#0d0d0d", "#0d0d0d", "#f5f5f5", "#141414", "#1b2430", "#101010",
+     {"#60a5fa", "#38bdf8", "#86efac", "#6b7280", "#fbbf24",
+      "#c4b5fd", "#7dd3fc", "#38bdf8", "#9ca3af"}},
+    {"black", "Black",
+     "#050505", "#0a0a0a", "#f5f5f5", "#8c8c8c",
+     "#3f3f46", "#ffffff", "#121212", "#ffffff", "#2a2a2a",
+     "#0d0d0d", "#0d0d0d", "#f5f5f5", "#141414", "#242424", "#101010",
+     {"#ffffff", "#d4d4d4", "#e5e5e5", "#737373", "#f0f0f0",
+      "#c8c8c8", "#fafafa", "#e5e5e5", "#a3a3a3"}},
+    {"black-gold", "Black · Gold",
+     "#050505", "#0a0905", "#f5f5f5", "#8c8c8c",
+     "#4a3a12", "#ffffff", "#17130a", "#fbbf24", "#2a2a2a",
+     "#0d0d0d", "#0d0d0d", "#f5f5f5", "#141414", "#2a2312", "#101010",
+     {"#fbbf24", "#fcd34d", "#a3be8c", "#78716c", "#f59e0b",
+      "#fde68a", "#fcd34d", "#f59e0b", "#a8a29e"}},
+    {"black-rose", "Black · Rose",
+     "#050505", "#0a0709", "#f5f5f5", "#9a8f97",
+     "#5b2140", "#ffffff", "#190f15", "#f472b6", "#2a2a2a",
+     "#0d0d0d", "#0d0d0d", "#f5f5f5", "#141414", "#2a1722", "#101010",
+     {"#f472b6", "#fb7185", "#86efac", "#7a6c75", "#fbbf24",
+      "#fda4af", "#f9a8d4", "#fb7185", "#a8a29e"}},
     {"midnight", "Midnight",
      "#0f172a", "#0c1324", "#dbe6ff", "#93a6c9",
      "#2c4a73", "#ffffff", "#16213a", "#38bdf8", "#263551",
@@ -27,12 +41,6 @@ static const AteTheme themes[] = {
      "#2b303b", "#2b303b", "#eceff4", "#3b4252", "#434c5e", "#3b4252",
      {"#81a1c1", "#8fbcbb", "#a3be8c", "#7f8a9e", "#b48ead",
       "#d08770", "#88c0d0", "#88c0d0", "#d8dee9"}},
-    {"paper", "Paper",
-     "#fbfaf7", "#f1efe9", "#2a2a2a", "#77736a",
-     "#d9e6f5", "#2a2a2a", "#f5f2ea", "#2f6fd0", "#d8d3c8",
-     "#f1efe9", "#f1efe9", "#2a2a2a", "#e7e3da", "#ddd8cc", "#fbfaf7",
-     {"#1f4f9c", "#2b6f7a", "#2f7d5b", "#9a958a", "#a35a2a",
-      "#7a4fbf", "#1f4f9c", "#2f6fd0", "#6b665d"}},
 };
 
 static int lower_eq(const char *a, const char *b) {

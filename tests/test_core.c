@@ -224,7 +224,7 @@ static void test_status(void) {
     CHECK(dir != NULL);
     if (!dir) return;
     setenv("ATLAS_CACHE_DIR", dir, 1);
-    AteStatus st = {"/tmp/a \"b\"\n.c", true, 3, 7, 42, "C", "blue-rose"};
+    AteStatus st = {"/tmp/a \"b\"\n.c", true, 3, 7, 42, "C", "black-blue"};
     CHECK(ate_status_write(&st) == 0);
     char *path = ate_status_path();
     CHECK(path != NULL);

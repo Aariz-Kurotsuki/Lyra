@@ -80,9 +80,9 @@ Lyra (binary and node id `atlas-edit`) is split into a display-free core
 
 ## UI
 
-- **`theme.c` / `theme.h`** — five palettes (window, header, gutter, status
-  bar, selection, cursor and nine token colours) plus the token enum's colour
-  slots. Theme changes regenerate the GTK CSS provider used by the window and
+- **`theme.c` / `theme.h`** — six dark palettes (window, header, gutter,
+  status bar, selection, cursor and nine token colours) plus the token enum's
+  colour slots. Theme changes regenerate the GTK CSS provider used by the window and
   editor; CSS also themes the tab strip, sidebar, search panel, quick-open
   overlay, find bar, tooltips and in-app dialogs.
 - **`editor.c` / `editor.h`** — the editing widget. It is a `GtkDrawingArea`

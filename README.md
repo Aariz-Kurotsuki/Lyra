@@ -48,7 +48,8 @@ renderer are its own C modules, with only GTK3, Cairo and Pango as dependencies.
 - **Session restore** — reopening with no arguments remembers open tabs and
   their cursor positions, the active tab, the project folder and sidebar
   state; old single-file sessions still load. Missing files are skipped safely.
-- **Five built-in themes** — Blue Rose (default), Rose, Midnight, Nord and Paper.
+- **Six dark built-in themes** — Black · Blue (default), Black, Black · Gold,
+  Black · Rose, Midnight and Nord.
 
 ## Build and install
 
@@ -163,7 +164,7 @@ Create `~/.config/atlas-edit/atlas-edit.conf` (or under
 are ignored.
 
 ```ini
-theme=blue-rose
+theme=black-blue
 font=Monospace
 font_size=12
 tab_width=4
@@ -172,7 +173,8 @@ line_numbers=true
 restore_session=true
 ```
 
-`theme` accepts `blue-rose`, `rose`, `midnight`, `nord` or `paper`. Setting
+`theme` accepts `black-blue`, `black`, `black-gold`, `black-rose`,
+`midnight` or `nord`.
 `ATLAS_EDIT_THEME` or passing `--theme NAME` overrides the config file.
 `restore_session=false` disables remembering tabs, project and sidebar state.
 
@@ -199,7 +201,7 @@ edits, cursor moves or theme changes and removed on exit.
   "col": 5,
   "lines": 20,
   "lang": "C",
-  "theme": "blue-rose"
+  "theme": "black-blue"
 }
 ```
 
