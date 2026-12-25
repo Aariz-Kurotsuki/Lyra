@@ -2600,7 +2600,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--version")) {
-            printf("atlas-edit %s\n", ATE_VERSION);
+            printf("Lyra %s (atlas-edit)\n", ATE_VERSION);
             return 0;
         }
         if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
