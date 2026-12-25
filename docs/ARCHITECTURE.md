@@ -38,7 +38,8 @@ ATLAS Edit is split into a display-free core (`src/core`) and a GTK3/Cairo UI
   garbage rejected), an exact non-truncating variant for paths, and a string
   writer that escapes quotes, backslashes and controls.
 - **`mesh.c` / `mesh.h`** — passive, read-only reader for sibling contract-v1
-  status files (`atlas-terminal`, `atex`, `atfind`) under the cache root.
+  status files (`atlas-terminal`, `atex`, `atfind`, `atlas-disk`,
+  `atlas-monitor`) under the cache root.
   Reads are bounded to 64 KiB, parse JSON fields through `json.c`, require
   matching `node` and `present:true`, and treat dead pids as absent. Produces
   a compact status-bar summary, multiline tooltip details, structured JSON

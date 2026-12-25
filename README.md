@@ -20,7 +20,8 @@ as dependencies.
 - **Find & Replace** — literal in-file find with live match count, and a
   replace-all that undoes in one step.
 - **Constellation mesh readout** — a passive status-bar view of live sibling
-  nodes (ATLAS Terminal, ATEX, AT-Find) with no polling.
+  nodes (ATLAS Terminal, ATEX, AT-Find, ATLAS Disk, ATLAS Monitor) with no
+  polling.
 - **External change handling** — an event-driven file watch (no polling):
   unchanged buffers reload automatically, while unsaved edits get a
   Reload/Dismiss banner instead of a silent overwrite.
@@ -151,10 +152,11 @@ edits, cursor moves or theme changes and removed on exit.
 `col` counts characters for display.
 
 **Reads (optional):** contract-v1 `status.json` files of sibling nodes from the
-same cache root — `atlas-terminal`, `atex` and `atfind`. A missing file, bad
-JSON, mismatched node id or dead `pid` is treated as absent; AT-Find publishes
-index state without a pid. Present nodes appear in the status bar (with full
-details in the tooltip), refreshed at startup and when the window gains focus —
+same cache root — `atlas-terminal`, `atex`, `atfind`, `atlas-disk` and
+`atlas-monitor`. A missing file, bad JSON, mismatched node id or dead `pid` is
+treated as absent; AT-Find publishes index state without a pid. Present nodes
+appear in the status bar (with full details in the tooltip), refreshed at
+startup and when the window gains focus —
 no polling. If `atlas-terminal` is absent, Open Terminal Here shows a clear
 message and the editor keeps working.
 

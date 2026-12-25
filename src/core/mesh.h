@@ -12,6 +12,8 @@ typedef enum {
     ATE_MESH_TERMINAL = 0,
     ATE_MESH_ATEX,
     ATE_MESH_ATFIND,
+    ATE_MESH_DISK,
+    ATE_MESH_MONITOR,
     ATE_MESH_COUNT
 } AteMeshKind;
 
@@ -24,7 +26,11 @@ typedef struct {
     char theme[32];
     char branch[128];
     char root[512];
+    char state[16];
+    double cpu;
+    double mem_pct;
     unsigned long long entries;
+    unsigned long long disk;
 } AteMeshNode;
 
 typedef struct {

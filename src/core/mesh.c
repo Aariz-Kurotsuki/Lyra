@@ -17,9 +17,9 @@
 #define ATE_MESH_PATH_MAX 1024
 
 static const char *const node_ids[ATE_MESH_COUNT] = {
-    "atlas-terminal", "atex", "atfind"};
+    "atlas-terminal", "atex", "atfind", "atlas-disk", "atlas-monitor"};
 static const char *const node_labels[ATE_MESH_COUNT] = {
-    "Terminal", "ATEX", "AT-Find"};
+    "Terminal", "ATEX", "AT-Find", "Disk", "Monitor"};
 
 const char *ate_mesh_node_id(AteMeshKind kind) {
     if (kind < 0 || kind >= ATE_MESH_COUNT) return "";
@@ -71,6 +71,16 @@ static bool parse_json_ull(const char *tok, unsigned long long *out) {
     errno = 0;
     unsigned long long v = strtoull(tok, &end, 10);
     if (errno || !end || *end) return false;
+    *out = v;
+    return true;
+}
+
+static bool parse_json_pct(const char *tok, double *out) {
+    if (!tok || !tok[0]) return false;
+    char *end = NULL;
+    errno = 0;
+    double v = strtod(tok, &end);
+    if (errno || !end || *end || !(v >= 0.0) || v > 100.0) return false;
     *out = v;
     return true;
 }
@@ -136,6 +146,31 @@ static void mesh_load_node(AteMeshNode *n, const char *cache_root,
             unsigned long long entries = 0;
             if (parse_json_ull(tok, &entries)) n->entries = entries;
         }
+    } else if (kind == ATE_MESH_DISK) {
+        ate_json_get_field(data, "root", n->root, sizeof n->root);
+        snprintf(n->state, sizeof n->state, "idle");
+        if (ate_json_get_field(data, "state", tok, sizeof tok)) {
+            if (strcmp(tok, "scanning") == 0)
+                snprintf(n->state, sizeof n->state, "scanning");
+            else if (strcmp(tok, "idle") == 0)
+                snprintf(n->state, sizeof n->state, "idle");
+        }
+        if (ate_json_get_field(data, "disk", tok, sizeof tok)) {
+            unsigned long long disk = 0;
+            if (parse_json_ull(tok, &disk)) n->disk = disk;
+        }
+    } else if (kind == ATE_MESH_MONITOR) {
+        snprintf(n->state, sizeof n->state, "live");
+        if (ate_json_get_field(data, "state", tok, sizeof tok)) {
+            if (strcmp(tok, "paused") == 0)
+                snprintf(n->state, sizeof n->state, "paused");
+            else if (strcmp(tok, "live") == 0)
+                snprintf(n->state, sizeof n->state, "live");
+        }
+        if (ate_json_get_field(data, "cpu", tok, sizeof tok))
+            parse_json_pct(tok, &n->cpu);
+        if (ate_json_get_field(data, "mem_pct", tok, sizeof tok))
+            parse_json_pct(tok, &n->mem_pct);
     }
     free(data);
 }
@@ -225,6 +260,20 @@ char *ate_mesh_summary(const AteMesh *mesh) {
             char cnt[32];
             format_count(cnt, sizeof cnt, n->entries);
             fprintf(f, "AT-Find %s files", cnt);
+        } else if (k == ATE_MESH_DISK) {
+            char p[64];
+            short_path(p, sizeof p, n->root);
+            fputs("Disk ", f);
+            if (p[0])
+                fputs(p, f);
+            else
+                fputs("idle", f);
+            if (n->state[0]) fprintf(f, " (%s)", n->state);
+        } else if (k == ATE_MESH_MONITOR) {
+            if (strcmp(n->state, "paused") == 0)
+                fputs("Monitor paused", f);
+            else
+                fprintf(f, "Monitor %.0f%% CPU", n->cpu);
         }
     }
     if (fclose(f) != 0) {
@@ -263,6 +312,14 @@ char *ate_mesh_details(const AteMesh *mesh) {
         } else if (k == ATE_MESH_ATFIND) {
             fprintf(f, "AT-Find — %llu files indexed", n->entries);
             if (n->root[0]) fprintf(f, " at %s", n->root);
+            if (n->version[0]) fprintf(f, " (v%s)", n->version);
+        } else if (k == ATE_MESH_DISK) {
+            fprintf(f, "ATLAS Disk — %s", n->root[0] ? n->root : "?");
+            if (n->state[0]) fprintf(f, " (%s)", n->state);
+            if (n->version[0]) fprintf(f, " v%s", n->version);
+        } else if (k == ATE_MESH_MONITOR) {
+            fprintf(f, "ATLAS Monitor — %.1f%% CPU, %.1f%% memory, %s", n->cpu,
+                    n->mem_pct, n->state[0] ? n->state : "live");
             if (n->version[0]) fprintf(f, " (v%s)", n->version);
         }
         fputc('\n', f);
@@ -315,6 +372,16 @@ char *ate_mesh_json(const AteMesh *mesh) {
             fprintf(f, ",\"entries\":%llu", n->entries);
             fputs(",\"root\":", f);
             ate_json_write_string(f, n->root);
+        } else if (k == ATE_MESH_DISK) {
+            fputs(",\"root\":", f);
+            ate_json_write_string(f, n->root);
+            fputs(",\"state\":", f);
+            ate_json_write_string(f, n->state);
+            fprintf(f, ",\"disk\":%llu", n->disk);
+        } else if (k == ATE_MESH_MONITOR) {
+            fprintf(f, ",\"cpu\":%.2f,\"mem_pct\":%.2f,\"state\":", n->cpu,
+                    n->mem_pct);
+            ate_json_write_string(f, n->state);
         }
         fputc('}', f);
     }
@@ -351,6 +418,13 @@ int ate_mesh_print(bool json) {
             } else if (k == ATE_MESH_ATFIND) {
                 printf("\tentries=%llu", n->entries);
                 if (n->root[0]) printf("\troot=%s", n->root);
+            } else if (k == ATE_MESH_DISK) {
+                if (n->root[0]) printf("\troot=%s", n->root);
+                if (n->state[0]) printf("\tstate=%s", n->state);
+                printf("\tdisk=%llu", n->disk);
+            } else if (k == ATE_MESH_MONITOR) {
+                printf("\tcpu=%.2f\tmem_pct=%.2f", n->cpu, n->mem_pct);
+                if (n->state[0]) printf("\tstate=%s", n->state);
             }
         }
         putchar('\n');

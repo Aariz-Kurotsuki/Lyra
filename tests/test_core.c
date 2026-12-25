@@ -405,6 +405,24 @@ static void test_mesh(void) {
                     "{\"node\":\"atfind\",\"contract\":1,"
                     "\"version\":\"0.8.0\",\"present\":true,"
                     "\"entries\":1728748,\"root\":\"/home/test\"}");
+    snprintf(sub, sizeof sub, "%s/atlas-disk", dir);
+    CHECK(mkdir(sub, 0700) == 0);
+    snprintf(path, sizeof path, "%s/status.json", sub);
+    snprintf(json, sizeof json,
+             "{\"node\":\"atlas-disk\",\"contract\":1,\"version\":\"0.1.0\","
+             "\"present\":true,\"pid\":%ld,\"root\":\"/home/test/Downloads\","
+             "\"state\":\"scanning\",\"disk\":4096}",
+             self);
+    write_text_file(path, json);
+    snprintf(sub, sizeof sub, "%s/atlas-monitor", dir);
+    CHECK(mkdir(sub, 0700) == 0);
+    snprintf(path, sizeof path, "%s/status.json", sub);
+    snprintf(json, sizeof json,
+             "{\"node\":\"atlas-monitor\",\"contract\":1,\"version\":\"0.1.0\","
+             "\"present\":true,\"pid\":%ld,\"state\":\"live\",\"cpu\":12.5,"
+             "\"mem_pct\":31.8}",
+             self);
+    write_text_file(path, json);
 
     AteMesh m;
     ate_mesh_load_root(&m, dir);
@@ -421,6 +439,14 @@ static void test_mesh(void) {
     CHECK(f->present && f->entries == 1728748ULL);
     CHECK(!strcmp(f->root, "/home/test"));
     CHECK(!strcmp(ate_mesh_node_id(ATE_MESH_ATFIND), "atfind"));
+    const AteMeshNode *d = &m.node[ATE_MESH_DISK];
+    CHECK(d->present && !strcmp(d->root, "/home/test/Downloads"));
+    CHECK(!strcmp(d->state, "scanning") && d->disk == 4096ULL);
+    const AteMeshNode *mo = &m.node[ATE_MESH_MONITOR];
+    CHECK(mo->present && !strcmp(mo->state, "live"));
+    CHECK(mo->cpu > 12.49 && mo->cpu < 12.51);
+    CHECK(mo->mem_pct > 31.79 && mo->mem_pct < 31.81);
+    CHECK(!strcmp(ate_mesh_node_id(ATE_MESH_MONITOR), "atlas-monitor"));
 
     char *summary = ate_mesh_summary(&m);
     CHECK(summary && strstr(summary, "Terminal"));
@@ -429,17 +455,25 @@ static void test_mesh(void) {
     CHECK(summary && strstr(summary, "ATEX"));
     CHECK(summary && strstr(summary, "AT-Find"));
     CHECK(summary && strstr(summary, "1.7M files"));
+    CHECK(summary && strstr(summary, "Disk /home/test/Downloads (scanning)"));
+    CHECK(summary && strstr(summary, "Monitor 12% CPU"));
     free(summary);
     char *details = ate_mesh_details(&m);
     CHECK(details && strstr(details, "ATLAS Terminal"));
     CHECK(details && strstr(details, "branch main"));
     CHECK(details && strstr(details, "ATEX"));
     CHECK(details && strstr(details, "1728748 files indexed"));
+    CHECK(details && strstr(details, "ATLAS Disk — /home/test/Downloads (scanning) v0.1.0"));
+    CHECK(details && strstr(details, "ATLAS Monitor — 12.5% CPU, 31.8% memory, live (v0.1.0)"));
     free(details);
     char *js = ate_mesh_json(&m);
     CHECK(js && strstr(js, "\"node\":\"atlas-edit\""));
     CHECK(js && strstr(js, "\"atlas-terminal\":{\"present\":true"));
     CHECK(js && strstr(js, "\"entries\":1728748"));
+    CHECK(js && strstr(js, "\"atlas-disk\":{\"present\":true"));
+    CHECK(js && strstr(js, "\"disk\":4096"));
+    CHECK(js && strstr(js, "\"atlas-monitor\":{\"present\":true"));
+    CHECK(js && strstr(js, "\"state\":\"live\""));
     free(js);
 
     /* Dead pid marks interactive nodes absent; AT-Find has no pid. */
@@ -472,10 +506,18 @@ static void test_mesh(void) {
     snprintf(sub, sizeof sub, "%s/atfind", dir);
     snprintf(path, sizeof path, "%s/status.json", sub);
     write_text_file(path, "{\"node\":\"atfind\",\"present\":false}");
+    snprintf(sub, sizeof sub, "%s/atlas-disk", dir);
+    snprintf(path, sizeof path, "%s/status.json", sub);
+    write_text_file(path, "{\"node\":\"atlas-disk\",\"present\":true}");
+    snprintf(sub, sizeof sub, "%s/atlas-monitor", dir);
+    snprintf(path, sizeof path, "%s/status.json", sub);
+    write_text_file(path, "{\"node\":\"atlas-monitor\",\"present\":true}");
     ate_mesh_load_root(&m, dir);
     CHECK(!m.node[ATE_MESH_TERMINAL].present);
     CHECK(!m.node[ATE_MESH_ATEX].present);
     CHECK(!m.node[ATE_MESH_ATFIND].present);
+    CHECK(!m.node[ATE_MESH_DISK].present);
+    CHECK(!m.node[ATE_MESH_MONITOR].present);
     CHECK(ate_mesh_summary(&m) == NULL);
     CHECK(ate_mesh_details(&m) == NULL);
 
@@ -488,8 +530,11 @@ static void test_mesh(void) {
         CHECK(!m.node[ATE_MESH_TERMINAL].present);
         CHECK(!m.node[ATE_MESH_ATEX].present);
         CHECK(!m.node[ATE_MESH_ATFIND].present);
+        CHECK(!m.node[ATE_MESH_DISK].present);
+        CHECK(!m.node[ATE_MESH_MONITOR].present);
         char *empty = ate_mesh_json(&m);
         CHECK(empty && strstr(empty, "\"atlas-terminal\":{\"present\":false}"));
+        CHECK(empty && strstr(empty, "\"atlas-monitor\":{\"present\":false}"));
         free(empty);
         rmdir(dir2);
     }
@@ -499,6 +544,14 @@ static void test_mesh(void) {
     unlink(path);
     snprintf(path, sizeof path, "%s/atfind/status.json", dir);
     unlink(path);
+    snprintf(path, sizeof path, "%s/atlas-disk/status.json", dir);
+    unlink(path);
+    snprintf(path, sizeof path, "%s/atlas-monitor/status.json", dir);
+    unlink(path);
+    snprintf(path, sizeof path, "%s/atlas-disk", dir);
+    rmdir(path);
+    snprintf(path, sizeof path, "%s/atlas-monitor", dir);
+    rmdir(path);
     snprintf(path, sizeof path, "%s/atex", dir);
     rmdir(path);
     snprintf(path, sizeof path, "%s/atlas-terminal", dir);
