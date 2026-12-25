@@ -1,8 +1,14 @@
 #include <gtk/gtk.h>
+#include <glib/gstdio.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+
+#ifdef GDK_WINDOWING_X11
+#include <gdk/gdkx.h>
+#include <X11/Xatom.h>
+#endif
 
 #include "core/fileio.h"
 #include "core/mesh.h"
@@ -27,6 +33,10 @@ typedef struct {
     bool auto_indent;
     bool line_numbers;
     bool restore_session;
+    int header_transparency; /* percent 0..80, default 0 (opaque) */
+    bool header_blur;        /* ask compositor to blur behind header bars */
+    int sidebar_transparency; /* percent 0..80, default 0 (opaque) */
+    bool sidebar_blur;        /* ask compositor to blur behind side panels */
 } Config;
 
 typedef struct App App;
@@ -52,6 +62,9 @@ typedef struct Tab {
 
 struct App {
     GtkWidget *window;
+    GtkWidget *headerbar;
+    bool glass;          /* compositor + RGBA visual available (or forced) */
+    bool blur_region_set;
     Tab *tabs[ATE_MAX_TABS];
     size_t tab_count;
     size_t active;
@@ -125,6 +138,7 @@ static void show_project_search(App *app);
 static void show_find(App *app);
 static void show_replace(App *app);
 static void goto_line_dialog(App *app);
+static void panel_glass_dialog(App *app);
 static void show_home(App *app);
 static void recent_add(App *app, const char *path);
 static void home_refresh_recent(App *app);
@@ -164,6 +178,28 @@ static void config_defaults(Config *c) {
     c->auto_indent = true;
     c->line_numbers = true;
     c->restore_session = true;
+    c->header_transparency = 0;
+    c->header_blur = false;
+    c->sidebar_transparency = 0;
+    c->sidebar_blur = false;
+}
+
+static int clamp_transparency(int v) {
+    if (v < 0) return 0;
+    if (v > 80) return 80;
+    return v;
+}
+
+static int parse_transparency(const char *v, int fallback) {
+    if (!v) return fallback;
+    char *end = NULL;
+    long n = strtol(v, &end, 10);
+    if (end == v) return fallback;
+    if (end && *end == '%') end++;
+    if (!end || *end != '\0') return fallback;
+    if (n < 0) n = 0;
+    if (n > 80) n = 80;
+    return (int)n;
 }
 
 static char *config_path(void) {
@@ -212,6 +248,18 @@ static void config_load(Config *c) {
         } else if (!strcmp(key, "restore_session")) {
             bool b;
             if (parse_bool(val, &b)) c->restore_session = b;
+        } else if (!strcmp(key, "header_transparency")) {
+            c->header_transparency =
+                parse_transparency(val, c->header_transparency);
+        } else if (!strcmp(key, "header_blur")) {
+            bool b;
+            if (parse_bool(val, &b)) c->header_blur = b;
+        } else if (!strcmp(key, "sidebar_transparency")) {
+            c->sidebar_transparency =
+                parse_transparency(val, c->sidebar_transparency);
+        } else if (!strcmp(key, "sidebar_blur")) {
+            bool b;
+            if (parse_bool(val, &b)) c->sidebar_blur = b;
         }
     }
     fclose(f);
@@ -220,15 +268,77 @@ static void config_load(Config *c) {
         snprintf(c->theme, sizeof c->theme, "%s", env_theme);
 }
 
-static char *build_css(const AteTheme *t) {
+static void config_save(const Config *c) {
+    if (!c) return;
+    char *path = config_path();
+    if (!path) return;
+    char *dir = g_path_get_dirname(path);
+    if (dir) {
+        g_mkdir_with_parents(dir, 0700);
+        g_free(dir);
+    }
+    GString *s = g_string_new(NULL);
+    g_string_append_printf(
+        s,
+        "theme=%s\nfont=%s\nfont_size=%d\ntab_width=%d\n"
+        "auto_indent=%s\nline_numbers=%s\nrestore_session=%s\n"
+        "header_transparency=%d\nheader_blur=%s\n"
+        "sidebar_transparency=%d\nsidebar_blur=%s\n",
+        c->theme, c->font, c->font_size, c->tab_width,
+        c->auto_indent ? "true" : "false",
+        c->line_numbers ? "true" : "false",
+        c->restore_session ? "true" : "false",
+        clamp_transparency(c->header_transparency),
+        c->header_blur ? "true" : "false",
+        clamp_transparency(c->sidebar_transparency),
+        c->sidebar_blur ? "true" : "false");
+    g_file_set_contents(path, s->str, (gssize)s->len, NULL);
+    g_string_free(s, TRUE);
+    g_free(path);
+}
+
+static void css_rgb_alpha(const char *hex, double alpha, char *out,
+                          size_t cap) {
+    unsigned r = 0, g = 0, b = 0;
+    const char *h = hex ? hex : "";
+    if (h[0] == '#') h++;
+    if (strlen(h) >= 6 && sscanf(h, "%2x%2x%2x", &r, &g, &b) == 3) {
+        snprintf(out, cap, "rgba(%u, %u, %u, %.3f)", r, g, b, alpha);
+    } else {
+        snprintf(out, cap, "%s", hex && hex[0] ? hex : "transparent");
+    }
+}
+
+static char *build_css(App *app) {
+    const AteTheme *t = app->theme;
     GString *s = g_string_new(NULL);
 #define CSS(...) g_string_append_printf(s, __VA_ARGS__)
-    CSS("window.ate-window { background-color: %s; color: %s; }\n", t->bg,
-        t->fg);
+    int ht = clamp_transparency(app->cfg.header_transparency);
+    int st = clamp_transparency(app->cfg.sidebar_transparency);
+    bool hdr_glass = app->glass && ht > 0;
+    bool side_glass = app->glass && st > 0;
+    bool any_glass = hdr_glass || side_glass;
+    char hdr_bg[96], side_bg[96];
+    if (hdr_glass) {
+        css_rgb_alpha(t->header_bg, (double)(100 - ht) / 100.0, hdr_bg,
+                      sizeof hdr_bg);
+    } else {
+        snprintf(hdr_bg, sizeof hdr_bg, "%s", t->header_bg);
+    }
+    if (side_glass) {
+        css_rgb_alpha(t->header_bg, (double)(100 - st) / 100.0, side_bg,
+                      sizeof side_bg);
+    } else {
+        snprintf(side_bg, sizeof side_bg, "%s", t->header_bg);
+    }
+    CSS("window.ate-window { background-color: %s; color: %s; }\n",
+        any_glass ? "transparent" : t->bg, t->fg);
+    CSS(".ate-window > box { background-color: %s; }\n",
+        any_glass ? "transparent" : t->bg);
     CSS("headerbar.ate-header { background-image: none; background-color: %s;"
         " color: %s; border-bottom: 1px solid %s; box-shadow: none;"
         " min-height: 44px; padding: 0 6px; }\n",
-        t->header_bg, t->fg, t->border);
+        hdr_bg, t->fg, t->border);
     CSS("headerbar.ate-header button { background-image: none;"
         " background-color: %s; color: %s; border: 1px solid %s;"
         " border-radius: 6px; box-shadow: none; padding: 4px 7px;"
@@ -245,12 +355,12 @@ static char *build_css(const AteTheme *t) {
     CSS(".ate-editor-wrap { background-color: %s; }\n", t->bg);
     /* Tab strip */
     CSS(".ate-tabbar { background-color: %s; border-bottom: 1px solid %s; }\n",
-        t->header_bg, t->border);
+        hdr_bg, t->border);
     CSS(".ate-tabbar viewport, .ate-tabbar box { background-color: %s; }\n",
-        t->header_bg);
+        hdr_bg);
     CSS(".ate-tabbar scrollbar { background-color: %s; border: none;"
         " min-height: 6px; }\n",
-        t->header_bg);
+        hdr_bg);
     CSS(".ate-tabbar scrollbar slider { background-color: %s;"
         " border-radius: 4px; min-width: 24px; min-height: 4px;"
         " margin: 1px; }\n",
@@ -275,7 +385,7 @@ static char *build_css(const AteTheme *t) {
         t->fg);
     /* Sidebar and search panels */
     CSS(".ate-sidebar { background-color: %s; border-right: 1px solid %s; }\n",
-        t->header_bg, t->border);
+        side_bg, t->border);
     CSS(".ate-panel-head { padding: 8px 6px 4px 10px; }\n");
     CSS(".ate-panel-title { color: %s; font-weight: 600; font-size: 12px; }\n",
         t->fg);
@@ -297,7 +407,7 @@ static char *build_css(const AteTheme *t) {
         t->button_hover);
     CSS(".ate-search-panel { background-color: %s; border-left: 1px solid %s;"
         " padding: 8px; }\n",
-        t->header_bg, t->border);
+        side_bg, t->border);
     CSS(".ate-search-panel entry { background-image: none;"
         " background-color: %s; color: %s; border: 1px solid %s;"
         " border-radius: 6px; padding: 4px 8px; box-shadow: none; }\n",
@@ -366,6 +476,8 @@ static char *build_css(const AteTheme *t) {
     CSS("popover.ate-menu { background-color: %s; color: %s;"
         " border: 1px solid %s; }\n",
         t->menu_bg, t->fg, t->border);
+    CSS("popover.ate-menu scrolledwindow, popover.ate-menu viewport"
+        " { background-color: transparent; border: none; }\n");
     CSS("popover.ate-menu button { background-image: none;"
         " background-color: transparent; color: %s; border: none;"
         " box-shadow: none; padding: 5px 10px; }\n",
@@ -643,12 +755,105 @@ static void on_editor_changed(void *data) {
     }
 }
 
+/* Ask a compositor to blur only the chrome panels (title bar, tab strip and
+ * the project/search side panels) via the widely supported
+ * _KDE_NET_WM_BLUR_BEHIND_REGION hint. Unsupported compositors simply ignore
+ * the property. */
+static void update_blur_region(App *app) {
+#ifdef GDK_WINDOWING_X11
+    if (!app || !app->window) return;
+    GdkWindow *gw = gtk_widget_get_window(app->window);
+    if (!gw || !GDK_IS_X11_WINDOW(gw)) return;
+    Display *dpy = GDK_WINDOW_XDISPLAY(gw);
+    Window xid = GDK_WINDOW_XID(gw);
+    Atom atom = XInternAtom(dpy, "_KDE_NET_WM_BLUR_BEHIND_REGION", False);
+    if (!atom) return;
+    bool hdr = app->glass && app->cfg.header_blur &&
+               clamp_transparency(app->cfg.header_transparency) > 0;
+    bool side = app->glass && app->cfg.sidebar_blur &&
+                clamp_transparency(app->cfg.sidebar_transparency) > 0;
+    if (!hdr && !side) {
+        if (app->blur_region_set) {
+            XDeleteProperty(dpy, xid, atom);
+            XFlush(dpy);
+            app->blur_region_set = false;
+        }
+        return;
+    }
+    GtkWidget *widgets[4] = {app->headerbar, app->tabbar_scroll,
+                             app->sidebar_rev, app->search_rev};
+    bool wants[4] = {hdr, hdr, side, side};
+    unsigned long rects[16];
+    int n = 0;
+    for (int i = 0; i < 4; i++) {
+        if (!wants[i]) continue;
+        GtkWidget *w = widgets[i];
+        if (!w || !gtk_widget_get_visible(w) || !gtk_widget_get_mapped(w))
+            continue;
+        int width = gtk_widget_get_allocated_width(w);
+        int height = gtk_widget_get_allocated_height(w);
+        if (width < 2 || height < 2) continue;
+        int x = 0, y = 0;
+        if (!gtk_widget_translate_coordinates(w, app->window, 0, 0, &x, &y))
+            continue;
+        if (x < 0) {
+            width += x;
+            x = 0;
+        }
+        if (y < 0) {
+            height += y;
+            y = 0;
+        }
+        if (width < 2 || height < 2) continue;
+        rects[n * 4 + 0] = (unsigned long)x;
+        rects[n * 4 + 1] = (unsigned long)y;
+        rects[n * 4 + 2] = (unsigned long)width;
+        rects[n * 4 + 3] = (unsigned long)height;
+        n++;
+    }
+    if (n <= 0) {
+        if (app->blur_region_set) {
+            XDeleteProperty(dpy, xid, atom);
+            XFlush(dpy);
+            app->blur_region_set = false;
+        }
+        return;
+    }
+    XChangeProperty(dpy, xid, atom, XA_CARDINAL, 32, PropModeReplace,
+                    (unsigned char *)rects, n * 4);
+    XFlush(dpy);
+    app->blur_region_set = true;
+#else
+    (void)app;
+#endif
+}
+
+static gboolean on_window_size_allocate(GtkWidget *widget,
+                                        GdkRectangle *allocation,
+                                        gpointer data) {
+    (void)widget;
+    (void)allocation;
+    update_blur_region(data);
+    return FALSE;
+}
+
+static void on_panel_reveal_notify(GObject *obj, GParamSpec *pspec,
+                                   gpointer data) {
+    (void)obj;
+    (void)pspec;
+    update_blur_region(data);
+}
+
 static void apply_theme(App *app, const AteTheme *theme) {
     if (!app || !theme) return;
     app->theme = theme;
-    char *css = build_css(theme);
+    char *css = build_css(app);
+    const char *dump_path = getenv("ATLAS_EDIT_DUMP_CSS");
+    if (dump_path && dump_path[0])
+        g_file_set_contents(dump_path, css, -1, NULL);
     gtk_css_provider_load_from_data(app->css, css, -1, NULL);
     g_free(css);
+    update_blur_region(app);
     app->suppress_change = true;
     for (size_t i = 0; i < app->tab_count; i++) {
         Tab *t = app->tabs[i];
@@ -2006,9 +2211,194 @@ static void on_theme_clicked(GtkButton *b, gpointer data) {
     App *app = data;
     size_t idx = GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(b), "ate-theme-idx"));
     const AteTheme *t = ate_theme_at(idx);
-    if (t) apply_theme(app, t);
+    if (t) {
+        snprintf(app->cfg.theme, sizeof app->cfg.theme, "%s", t->id);
+        apply_theme(app, t);
+    }
     GtkWidget *pop = gtk_widget_get_ancestor(GTK_WIDGET(b), GTK_TYPE_POPOVER);
     if (pop) gtk_popover_popdown(GTK_POPOVER(pop));
+    if (app->ed) ate_editor_focus_text(app->ed);
+}
+
+typedef struct {
+    App *app;
+    GtkWidget *hscale;
+    GtkWidget *hvalue;
+    GtkWidget *hcheck;
+    GtkWidget *sscale;
+    GtkWidget *svalue;
+    GtkWidget *scheck;
+    bool syncing;
+} GlassDialog;
+
+static void glass_sync(GlassDialog *g) {
+    g->syncing = true;
+    int ht = clamp_transparency(g->app->cfg.header_transparency);
+    int st = clamp_transparency(g->app->cfg.sidebar_transparency);
+    gtk_range_set_value(GTK_RANGE(g->hscale), ht);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->hcheck),
+                                 g->app->cfg.header_blur);
+    gtk_range_set_value(GTK_RANGE(g->sscale), st);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->scheck),
+                                 g->app->cfg.sidebar_blur);
+    char buf[32];
+    snprintf(buf, sizeof buf, "%d%%", ht);
+    gtk_label_set_text(GTK_LABEL(g->hvalue), buf);
+    snprintf(buf, sizeof buf, "%d%%", st);
+    gtk_label_set_text(GTK_LABEL(g->svalue), buf);
+    g->syncing = false;
+}
+
+static void glass_apply(GlassDialog *g) {
+    if (g->syncing) return;
+    App *app = g->app;
+    app->cfg.header_transparency = clamp_transparency(
+        (int)(gtk_range_get_value(GTK_RANGE(g->hscale)) + 0.5));
+    app->cfg.header_blur =
+        gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->hcheck));
+    app->cfg.sidebar_transparency = clamp_transparency(
+        (int)(gtk_range_get_value(GTK_RANGE(g->sscale)) + 0.5));
+    app->cfg.sidebar_blur =
+        gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->scheck));
+    char buf[32];
+    snprintf(buf, sizeof buf, "%d%%", app->cfg.header_transparency);
+    gtk_label_set_text(GTK_LABEL(g->hvalue), buf);
+    snprintf(buf, sizeof buf, "%d%%", app->cfg.sidebar_transparency);
+    gtk_label_set_text(GTK_LABEL(g->svalue), buf);
+    apply_theme(app, app->theme);
+}
+
+static void glass_range_changed(GtkRange *range, gpointer data) {
+    (void)range;
+    glass_apply(data);
+}
+
+static void glass_toggle_changed(GtkToggleButton *btn, gpointer data) {
+    (void)btn;
+    glass_apply(data);
+}
+
+static GtkWidget *glass_scale_row(GlassDialog *g, GtkWidget **scale_out,
+                                  GtkWidget **value_out, int initial) {
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *scale =
+        gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0, 80, 5);
+    gtk_scale_set_draw_value(GTK_SCALE(scale), FALSE);
+    gtk_range_set_value(GTK_RANGE(scale), clamp_transparency(initial));
+    gtk_widget_set_hexpand(scale, TRUE);
+    GtkWidget *val = gtk_label_new(NULL);
+    char buf[32];
+    snprintf(buf, sizeof buf, "%d%%", clamp_transparency(initial));
+    gtk_label_set_text(GTK_LABEL(val), buf);
+    gtk_label_set_width_chars(GTK_LABEL(val), 5);
+    gtk_widget_set_halign(val, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(row), scale, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(row), val, FALSE, FALSE, 0);
+    g_signal_connect(scale, "value-changed", G_CALLBACK(glass_range_changed), g);
+    *scale_out = scale;
+    *value_out = val;
+    return row;
+}
+
+static void panel_glass_dialog(App *app) {
+    if (!app) return;
+    GlassDialog g;
+    memset(&g, 0, sizeof g);
+    g.app = app;
+    g.syncing = true;
+    GtkWidget *d = gtk_dialog_new_with_buttons(
+        "Panel Glass", GTK_WINDOW(app->window),
+        GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+        "Reset glass", 1, "_Close", GTK_RESPONSE_CLOSE, NULL);
+    style_dialog(d);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_container_set_border_width(GTK_CONTAINER(box), 14);
+    gtk_widget_set_size_request(box, 430, -1);
+
+    GtkWidget *hint = gtk_label_new(
+        "Transparency and blur apply only to the title bar, the tab strip and "
+        "the project and search side panels. The editor, home page, status "
+        "bar, find bar, menus and dialogs stay solid. Blur is provided by "
+        "the compositor when it supports the blur hint; without one, panels "
+        "stay opaque.");
+    gtk_label_set_line_wrap(GTK_LABEL(hint), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(hint), 52);
+    gtk_label_set_xalign(GTK_LABEL(hint), 0.0f);
+    gtk_style_context_add_class(gtk_widget_get_style_context(hint), "ate-dim");
+    gtk_box_pack_start(GTK_BOX(box), hint, FALSE, FALSE, 0);
+
+    GtkWidget *hhead = gtk_label_new("Header bars");
+    gtk_widget_set_halign(hhead, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(box), hhead, FALSE, FALSE, 0);
+    GtkWidget *hrow = glass_scale_row(
+        &g, &g.hscale, &g.hvalue,
+        clamp_transparency(app->cfg.header_transparency));
+    GtkWidget *hlabel = gtk_label_new("Transparency");
+    gtk_label_set_width_chars(GTK_LABEL(hlabel), 14);
+    gtk_widget_set_halign(hlabel, GTK_ALIGN_START);
+    GtkWidget *hline = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_box_pack_start(GTK_BOX(hline), hlabel, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(hline), hrow, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(box), hline, FALSE, FALSE, 0);
+    g.hcheck = gtk_check_button_new_with_label(
+        "Blur behind header bars (compositor)");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g.hcheck),
+                                 app->cfg.header_blur);
+    gtk_widget_set_halign(g.hcheck, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(box), g.hcheck, FALSE, FALSE, 0);
+
+    GtkWidget *shead = gtk_label_new("Side panels");
+    gtk_widget_set_halign(shead, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(box), shead, FALSE, FALSE, 0);
+    GtkWidget *srow = glass_scale_row(
+        &g, &g.sscale, &g.svalue,
+        clamp_transparency(app->cfg.sidebar_transparency));
+    GtkWidget *slabel = gtk_label_new("Transparency");
+    gtk_label_set_width_chars(GTK_LABEL(slabel), 14);
+    gtk_widget_set_halign(slabel, GTK_ALIGN_START);
+    GtkWidget *sline = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_box_pack_start(GTK_BOX(sline), slabel, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(sline), srow, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(box), sline, FALSE, FALSE, 0);
+    g.scheck = gtk_check_button_new_with_label(
+        "Blur behind side panels (compositor)");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g.scheck),
+                                 app->cfg.sidebar_blur);
+    gtk_widget_set_halign(g.scheck, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(box), g.scheck, FALSE, FALSE, 0);
+
+    if (!app->glass) {
+        GtkWidget *note = gtk_label_new(
+            "No compositing window manager was detected, so the panels stay "
+            "opaque until one is available.");
+        gtk_label_set_line_wrap(GTK_LABEL(note), TRUE);
+        gtk_label_set_max_width_chars(GTK_LABEL(note), 52);
+        gtk_label_set_xalign(GTK_LABEL(note), 0.0f);
+        gtk_style_context_add_class(gtk_widget_get_style_context(note),
+                                    "ate-dim");
+        gtk_box_pack_start(GTK_BOX(box), note, FALSE, FALSE, 0);
+    }
+
+    g_signal_connect(g.hcheck, "toggled", G_CALLBACK(glass_toggle_changed), &g);
+    g_signal_connect(g.scheck, "toggled", G_CALLBACK(glass_toggle_changed), &g);
+
+    gtk_container_add(GTK_CONTAINER(gtk_dialog_get_content_area(GTK_DIALOG(d))),
+                      box);
+    gtk_dialog_set_default_response(GTK_DIALOG(d), GTK_RESPONSE_CLOSE);
+    gtk_widget_show_all(d);
+    g.syncing = false;
+    for (;;) {
+        int resp = gtk_dialog_run(GTK_DIALOG(d));
+        if (resp != 1) break;
+        app->cfg.header_transparency = 0;
+        app->cfg.header_blur = false;
+        app->cfg.sidebar_transparency = 0;
+        app->cfg.sidebar_blur = false;
+        glass_sync(&g);
+        apply_theme(app, app->theme);
+    }
+    gtk_widget_destroy(d);
+    config_save(&app->cfg);
     if (app->ed) ate_editor_focus_text(app->ed);
 }
 
@@ -2030,6 +2420,8 @@ static void menu_action(App *app, const char *id) {
         show_project_search(app);
     } else if (!strcmp(id, "sidebar")) {
         toggle_sidebar(app);
+    } else if (!strcmp(id, "glass")) {
+        panel_glass_dialog(app);
     } else if (!strcmp(id, "closetab")) {
         close_tab(app, app->tab);
     } else if (!strcmp(id, "find")) {
@@ -2121,9 +2513,17 @@ static GtkWidget *build_popover(App *app) {
     menu_button(app, box, "Toggle Comment", "comment");
     menu_button(app, box, "Duplicate Line", "duplicate");
     menu_button(app, box, "Open Terminal Here", "terminal");
+    menu_button(app, box, "Panel Glass…", "glass");
     menu_button(app, box, "About Lyra", "about");
-    gtk_widget_show_all(box);
-    gtk_container_add(GTK_CONTAINER(pop), box);
+    GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll),
+                                                     TRUE);
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll), 600);
+    gtk_container_add(GTK_CONTAINER(scroll), box);
+    gtk_widget_show_all(scroll);
+    gtk_container_add(GTK_CONTAINER(pop), scroll);
     update_theme_buttons(app);
     return pop;
 }
@@ -2338,6 +2738,20 @@ static void build_window(App *app) {
     app->window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_style_context_add_class(gtk_widget_get_style_context(app->window),
                                 "ate-window");
+    {
+        GdkScreen *scr = gtk_widget_get_screen(app->window);
+        GdkVisual *rgba = scr ? gdk_screen_get_rgba_visual(scr) : NULL;
+        const char *force = getenv("ATLAS_EDIT_GLASS");
+        bool force_glass = force && force[0] == '1';
+        bool composited = scr && rgba && gdk_screen_is_composited(scr);
+        app->glass = (composited != 0) || force_glass;
+        if (app->glass && rgba) {
+            gtk_widget_set_visual(app->window, rgba);
+            gtk_widget_set_app_paintable(app->window, TRUE);
+        }
+    }
+    g_signal_connect(app->window, "size-allocate",
+                     G_CALLBACK(on_window_size_allocate), app);
     gtk_window_set_default_size(GTK_WINDOW(app->window), 1120, 740);
     gtk_window_set_title(GTK_WINDOW(app->window), "Lyra");
     gtk_window_set_icon_name(GTK_WINDOW(app->window), "atlas-edit");
@@ -2350,6 +2764,7 @@ static void build_window(App *app) {
                      app);
 
     GtkWidget *hb = gtk_header_bar_new();
+    app->headerbar = hb;
     gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(hb), TRUE);
     gtk_style_context_add_class(gtk_widget_get_style_context(hb), "ate-header");
     gtk_header_bar_set_decoration_layout(GTK_HEADER_BAR(hb), ":minimize,maximize,close");
@@ -2428,6 +2843,18 @@ static void build_window(App *app) {
                                   pui_focus_cb, app);
     app->sidebar_rev = ate_project_ui_sidebar(app->pui);
     app->search_rev = ate_project_ui_search_panel(app->pui);
+    if (app->sidebar_rev) {
+        g_signal_connect(app->sidebar_rev, "notify::reveal-child",
+                         G_CALLBACK(on_panel_reveal_notify), app);
+        g_signal_connect(app->sidebar_rev, "notify::child-revealed",
+                         G_CALLBACK(on_panel_reveal_notify), app);
+    }
+    if (app->search_rev) {
+        g_signal_connect(app->search_rev, "notify::reveal-child",
+                         G_CALLBACK(on_panel_reveal_notify), app);
+        g_signal_connect(app->search_rev, "notify::child-revealed",
+                         G_CALLBACK(on_panel_reveal_notify), app);
+    }
     app->quick_rev = ate_project_ui_quick_open(app->pui);
     GtkWidget *quick_scrim = ate_project_ui_quick_scrim(app->pui);
 

@@ -84,7 +84,12 @@ Lyra (binary and node id `atlas-edit`) is split into a display-free core
   status bar, selection, cursor and nine token colours) plus the token enum's
   colour slots. Theme changes regenerate the GTK CSS provider used by the window and
   editor; CSS also themes the tab strip, sidebar, search panel, quick-open
-  overlay, find bar, tooltips and in-app dialogs.
+  overlay, find bar, tooltips and in-app dialogs. When the window is composited
+  (RGBA visual available) and `header_transparency` / `sidebar_transparency`
+  are above 0, the window background becomes transparent, the header bar, tab
+  strip and side panels take the matching alpha, and the editor, home page,
+  status bar, find bar, menus and dialogs stay opaque; without a compositor
+  every surface stays opaque.
 - **`editor.c` / `editor.h`** — the editing widget. It is a `GtkDrawingArea`
   plus a thin vertical scrollbar. `on_draw` paints the background, current
   line, gutter, selection rectangles, token-coloured lines through a single
@@ -124,9 +129,18 @@ Lyra (binary and node id `atlas-edit`) is split into a display-free core
   header bar with sidebar/new/open/save/quick-open buttons and menu, scrollable
   tab strip, stack of per-tab pages (change banner + editor), two-row
   find/replace bar with live match count, status bar with optional
-  constellation readout, dialogs (Open, Save As, Go to Line, About, error and
-  per-tab discard confirmation), drag-and-drop of `text/uri-list`, and the
-  debounced status writer. A fixed array of up to 32 `Tab` records holds each
+  constellation readout, dialogs (Open, Save As, Go to Line, Panel Glass,
+  About, error and per-tab discard confirmation), drag-and-drop of
+  `text/uri-list`, and the debounced status writer. The menu popover is
+  wrapped in a scrolled window (max 600 px) so its items stay reachable on
+  short screens. The window requests an RGBA visual when the screen is
+  composited, publishes `_KDE_NET_WM_BLUR_BEHIND_REGION` rectangles for the
+  header bar, tab strip and visible side panels when their blur prefs are on,
+  and updates them on size changes and panel reveal/hide notifications.
+  Config keys are read at start and written by the Panel Glass dialog
+  (`config_save`, atomic via `g_file_set_contents`). `ATLAS_EDIT_GLASS=1`
+  forces the glass path on a non-composited test display and
+  `ATLAS_EDIT_DUMP_CSS=path` writes the generated CSS for verification. A fixed array of up to 32 `Tab` records holds each
   editor, its widgets, watch state and change bar; the active tab is always
   valid (closing the last tab resets it to an empty untitled document). Opening
   an already-open canonical path focuses its tab; a pristine untitled active

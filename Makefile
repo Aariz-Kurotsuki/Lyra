@@ -8,8 +8,8 @@ CFLAGS ?= -O2 -g
 CPPFLAGS += -Isrc -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 \
 	-DATE_VERSION=\"$(VERSION)\"
 CFLAGS += -std=c99 -pthread $(WARN)
-GTK_CFLAGS := $(shell $(PKG_CONFIG) --cflags gtk+-3.0 cairo pango)
-GTK_LIBS := $(shell $(PKG_CONFIG) --libs gtk+-3.0 cairo pango)
+GTK_CFLAGS := $(shell $(PKG_CONFIG) --cflags gtk+-3.0 cairo pango x11)
+GTK_LIBS := $(shell $(PKG_CONFIG) --libs gtk+-3.0 cairo pango x11)
 
 CORE_SRC := src/core/buffer.c src/core/fileio.c src/core/highlight.c \
 	src/core/search.c src/core/mesh.c src/core/json.c src/core/session.c \

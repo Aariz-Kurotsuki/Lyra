@@ -54,7 +54,8 @@ renderer are its own C modules, with only GTK3, Cairo and Pango as dependencies.
 ## Build and install
 
 Dependencies: a C compiler, `make`, `pkg-config`, and the development headers
-for GTK 3, Cairo and Pango (for example `libgtk-3-dev` on Debian/Ubuntu).
+for GTK 3, Cairo, Pango and X11 (for example `libgtk-3-dev` and `libx11-dev` on
+Debian/Ubuntu).
 
 ```sh
 make
@@ -153,9 +154,19 @@ The header buttons are Sidebar, New, Open, Save and Quick Open; the menu has
 theme selection, Home, New Tab, Open File…, Open Folder…, Quick Open, Search in
 Project, Toggle Sidebar, Close Tab, Save As, Find, Replace, Go to Line, Toggle
 Comment, Duplicate Line, **Open Terminal Here** (starts `atlas-terminal` in the
-file's folder when it is installed) and About Lyra. The find bar shows a live match count;
-**Replace All** replaces every literal match as one undoable edit and never
-merges with your next typing run.
+file's folder when it is installed), Panel Glass… and About Lyra. The find bar
+shows a live match count; **Replace All** replaces every literal match as one
+undoable edit and never merges with your next typing run.
+
+**Panel Glass…** in the menu sets Header transparency and Sidebar transparency
+(0–80% in 5% steps) and Blur behind header bars / Blur behind side panels for
+the compositor. Only the title bar, the tab strip and the project/search side
+panels take the glass effect; the editor, home page, status bar, find bar,
+menus and dialogs stay solid. On a compositing window manager the window
+background becomes transparent and those panels turn translucent, and the
+compositor blurs behind them when it supports
+`_KDE_NET_WM_BLUR_BEHIND_REGION`. Without a compositor the panels fall back to
+opaque. Closing the dialog saves the settings to the config file.
 
 ## Configuration (optional)
 
@@ -171,12 +182,21 @@ tab_width=4
 auto_indent=true
 line_numbers=true
 restore_session=true
+header_transparency=0
+header_blur=false
+sidebar_transparency=0
+sidebar_blur=false
 ```
 
 `theme` accepts `black-blue`, `black`, `black-gold`, `black-rose`,
 `midnight` or `nord`.
 `ATLAS_EDIT_THEME` or passing `--theme NAME` overrides the config file.
 `restore_session=false` disables remembering tabs, project and sidebar state.
+`header_transparency` and `sidebar_transparency` accept 0–80 (a trailing `%`
+is accepted; values are clamped); `header_blur` and `sidebar_blur` request
+compositor blur behind those panels. All four are editable from **Panel
+Glass…** in the menu, which writes the config file when the dialog closes;
+without a compositing window manager the panels stay opaque.
 
 ## Integration
 
