@@ -187,10 +187,11 @@ opaque. Closing the dialog saves the settings to the config file.
 Lyra loads small declarative `.ate` files (key=value lines, `format=1`,
 max 32 KiB each, max 64 loaded) from `ATLAS_EDIT_EXTENSIONS` (colon-separated
 directories) or, by default, `atlas-edit/extensions` under the XDG data and
-config directories. System extensions ship in
+config directories. System-wide extensions can be placed in
 `/usr/local/share/atlas-edit/extensions`; user files in
-`~/.config/atlas-edit/extensions` override them by id. Files contain no
-executable code and no network access is performed.
+`~/.config/atlas-edit/extensions` override them by id. No extension files
+are bundled in the source repository. Files contain no executable code and no
+network access is performed.
 
 Language extensions add syntax highlighting for new file types. Example
 `~/.config/atlas-edit/extensions/zig.ate`:
@@ -214,8 +215,7 @@ Host extensions map git remotes to web URLs for the two host menu actions and
 the status-bar repository label (`owner/repo · branch`). Templates accept
 `{host}`, `{owner}`, `{repo}`, `{branch}`, `{path}` and `{line}`;
 only `http://` and `https://` results are opened, via `xdg-open` when you
-click the menu item. Shipped: `rust`, `go`, `java` (languages) and
-`github`, `gitlab` (hosts). Example host extension:
+click the menu item. Example host extension:
 
 ```
 format=1

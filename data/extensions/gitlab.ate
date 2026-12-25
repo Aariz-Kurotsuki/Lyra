@@ -1,8 +1,0 @@
-# Lyra git host extension: GitLab (gitlab.com and self-hosted GitLab)
-format=1
-id=gitlab
-name=GitLab
-kind=host
-hosts=gitlab.com,www.gitlab.com
-repo_url=https://{host}/{owner}/{repo}
-file_url=https://{host}/{owner}/{repo}/-/blob/{branch}/{path}#L{line}

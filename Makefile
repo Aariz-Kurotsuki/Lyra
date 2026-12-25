@@ -44,16 +44,11 @@ BINDIR ?= $(PREFIX)/bin
 DATADIR ?= $(PREFIX)/share
 APPDIR ?= $(DATADIR)/applications
 ICONDIR ?= $(DATADIR)/icons/hicolor/scalable/apps
-EXTDIR ?= $(DATADIR)/atlas-edit/extensions
-EXT_FILES := $(wildcard data/extensions/*.ate)
 
 install: atlas-edit
 	install -Dm755 atlas-edit "$(DESTDIR)$(BINDIR)/atlas-edit"
 	install -Dm644 data/atlas-edit.desktop "$(DESTDIR)$(APPDIR)/atlas-edit.desktop"
 	install -Dm644 data/atlas-edit.svg "$(DESTDIR)$(ICONDIR)/atlas-edit.svg"
-	@for f in $(EXT_FILES); do \
-	  install -Dm644 "$$f" "$(DESTDIR)$(EXTDIR)/$$(basename "$$f")" || exit 1; \
-	done
 	@if [ -z "$(DESTDIR)" ]; then \
 	  if command -v update-desktop-database >/dev/null 2>&1; then \
 	    update-desktop-database "$(APPDIR)" >/dev/null 2>&1 || true; \
@@ -67,10 +62,6 @@ uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/atlas-edit" \
 	      "$(DESTDIR)$(APPDIR)/atlas-edit.desktop" \
 	      "$(DESTDIR)$(ICONDIR)/atlas-edit.svg"
-	@for f in $(EXT_FILES); do \
-	  rm -f "$(DESTDIR)$(EXTDIR)/$$(basename "$$f")"; \
-	done
-	@rmdir "$(DESTDIR)$(EXTDIR)" 2>/dev/null || true
 	@if [ -z "$(DESTDIR)" ]; then \
 	  if command -v update-desktop-database >/dev/null 2>&1; then \
 	    update-desktop-database "$(APPDIR)" >/dev/null 2>&1 || true; \
