@@ -1,6 +1,7 @@
-# ATLAS Edit architecture
+# Lyra architecture
 
-ATLAS Edit is split into a display-free core (`src/core`) and a GTK3/Cairo UI
+Lyra (binary and node id `atlas-edit`) is split into a display-free core
+(`src/core`) and a GTK3/Cairo UI
 (`src/ui`). The core links and tests without GTK.
 
 ## Core
@@ -142,7 +143,7 @@ ATLAS Edit is split into a display-free core (`src/core`) and a GTK3/Cairo UI
   before quitting. The mesh readout is refreshed at startup and on window
   focus-in, never on a timer. Each tab has its own `GFileMonitor` on the open
   path; events are debounced 220 ms per tab and reconciled against a stored
-  mtime-nanosecond/size stamp so ATLAS Edit's own atomic saves are ignored.
+  mtime-nanosecond/size stamp so Lyra's own atomic saves are ignored.
   Clean buffers reload automatically, modified buffers get a tab-local banner
   with Reload (confirm first) and Dismiss, and a removed file shows a notice
   until saved. Ctrl+Q, window close and closing a modified tab confirm each

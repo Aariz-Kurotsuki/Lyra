@@ -17,6 +17,7 @@
 #endif
 
 #define ATE_MAX_TABS ATE_SESSION_MAX_TABS
+#define ATE_RECENT_MAX 8
 
 typedef struct {
     char theme[32];
@@ -69,6 +70,14 @@ struct App {
     GtkWidget *tabbar_scroll;
     GtkWidget *tabbox;
     GtkWidget *stack;
+    GtkWidget *home_page;
+    GtkWidget *home_new_btn;
+    GtkWidget *home_recent_section;
+    GtkWidget *home_recent_box;
+    GtkWidget *home_project;
+    char *recent[ATE_RECENT_MAX];
+    size_t nrecent;
+    bool on_home;
     AteProjectUi *pui;
     GtkWidget *sidebar_rev;
     GtkWidget *search_rev;
@@ -116,6 +125,10 @@ static void show_project_search(App *app);
 static void show_find(App *app);
 static void show_replace(App *app);
 static void goto_line_dialog(App *app);
+static void show_home(App *app);
+static void recent_add(App *app, const char *path);
+static void home_refresh_recent(App *app);
+static void home_update_project(App *app);
 
 static char *trim_inplace(char *s) {
     if (!s) return s;
@@ -404,6 +417,42 @@ static char *build_css(const AteTheme *t) {
         " padding: 4px 8px; }\n",
         t->bg, t->fg, t->border);
     CSS("dialog.ate-dialog .dialog-action-area button { min-width: 88px; }\n");
+    /* Home page */
+    CSS(".ate-home { background-color: %s; }\n", t->bg);
+    CSS(".ate-home-card { background-color: %s; border: 1px solid %s;"
+        " border-radius: 16px; padding: 24px 26px; }\n",
+        t->menu_bg, t->border);
+    CSS(".ate-home-title { font-size: 18px; font-weight: 700; color: %s; }\n",
+        t->fg);
+    CSS(".ate-home-sub { font-size: 12px; color: %s; }\n", t->dim);
+    CSS(".ate-home-section { font-size: 10px; font-weight: 700; color: %s; }\n",
+        t->dim);
+    CSS(".ate-home-project { font-size: 11px; color: %s;"
+        " background-color: %s; border-radius: 8px; padding: 8px 10px; }\n",
+        t->dim, t->button_bg);
+    CSS(".ate-home-hint { font-size: 11px; color: %s; }\n", t->dim);
+    CSS(".ate-home button.ate-home-action { background-image: none;"
+        " background-color: %s; color: %s; border: 1px solid %s;"
+        " border-radius: 10px; box-shadow: none; padding: 10px 12px;"
+        " min-height: 0; }\n",
+        t->button_bg, t->fg, t->border);
+    CSS(".ate-home button.ate-home-action:hover { background-color: %s;"
+        " border-color: %s; }\n",
+        t->button_hover, t->cursor);
+    CSS(".ate-home .ate-home-action-title { font-weight: 600; color: %s; }\n",
+        t->fg);
+    CSS(".ate-home .ate-home-action-sub { font-size: 11px; color: %s; }\n",
+        t->dim);
+    CSS(".ate-home-action image, .ate-home-logo { color: %s; }\n", t->cursor);
+    CSS(".ate-home button.ate-home-recent { background-image: none;"
+        " background-color: transparent; color: %s; border: none;"
+        " border-radius: 8px; box-shadow: none; padding: 6px 8px;"
+        " min-height: 0; }\n",
+        t->fg);
+    CSS(".ate-home button.ate-home-recent:hover { background-color: %s; }\n",
+        t->button_hover);
+    CSS(".ate-home-recent-title { color: %s; font-weight: 600; }\n", t->fg);
+    CSS(".ate-home-recent-sub { color: %s; font-size: 11px; }\n", t->dim);
 #undef CSS
     return g_string_free(s, FALSE);
 }
@@ -417,7 +466,7 @@ static void show_error(App *app, const char *msg) {
     GtkWidget *d = gtk_message_dialog_new(
         GTK_WINDOW(app->window), GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
         GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE, "%s", msg ? msg : "Error");
-    gtk_window_set_title(GTK_WINDOW(d), "ATLAS Edit");
+    gtk_window_set_title(GTK_WINDOW(d), "Lyra");
     style_dialog(d);
     gtk_dialog_run(GTK_DIALOG(d));
     gtk_widget_destroy(d);
@@ -466,10 +515,30 @@ static void update_tab_label(App *app, Tab *t) {
 }
 
 static void update_ui(App *app) {
-    if (!app || !app->ed) return;
+    if (!app) return;
+    if (app->on_home || !app->ed) {
+        gtk_window_set_title(GTK_WINDOW(app->window), "Lyra");
+        if (app->title_label)
+            gtk_label_set_text(GTK_LABEL(app->title_label), "Lyra");
+        if (app->subtitle_label)
+            gtk_label_set_text(GTK_LABEL(app->subtitle_label),
+                               "ATLAS text editor");
+        if (app->status_lang)
+            gtk_label_set_text(GTK_LABEL(app->status_lang), "Home");
+        if (app->status_theme)
+            gtk_label_set_text(GTK_LABEL(app->status_theme), app->theme->name);
+        if (app->status_pos)
+            gtk_label_set_text(GTK_LABEL(app->status_pos), "");
+        if (app->status_dirty) {
+            gtk_label_set_text(GTK_LABEL(app->status_dirty), "");
+            gtk_style_context_remove_class(
+                gtk_widget_get_style_context(app->status_dirty), "ate-accent");
+        }
+        return;
+    }
     const char *title = ate_editor_title(app->ed);
     bool mod = ate_editor_modified(app->ed);
-    char *wtitle = g_strdup_printf("%s%s — ATLAS Edit", title, mod ? "*" : "");
+    char *wtitle = g_strdup_printf("%s%s — Lyra", title, mod ? "*" : "");
     gtk_window_set_title(GTK_WINDOW(app->window), wtitle);
     g_free(wtitle);
     gtk_label_set_text(GTK_LABEL(app->title_label), title);
@@ -768,7 +837,7 @@ static void on_change_reload_clicked(GtkButton *b, gpointer data) {
             GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
             GTK_MESSAGE_WARNING, GTK_BUTTONS_NONE, "%s",
             "Reload from disk and discard your unsaved changes?");
-        gtk_window_set_title(GTK_WINDOW(d), "ATLAS Edit");
+        gtk_window_set_title(GTK_WINDOW(d), "Lyra");
         style_dialog(d);
         gtk_dialog_add_button(GTK_DIALOG(d), "_Cancel", GTK_RESPONSE_CANCEL);
         gtk_dialog_add_button(GTK_DIALOG(d), "_Reload", GTK_RESPONSE_ACCEPT);
@@ -836,6 +905,8 @@ static bool save_as_dialog(App *app, Tab *t) {
     gtk_widget_destroy(d);
     if (ok) {
         watch_arm(t, ate_editor_path(t->ed));
+        const char *saved = ate_editor_path(t->ed);
+        if (saved && saved[0]) recent_add(app, saved);
         update_tab_label(app, t);
         if (t == app->tab) update_ui(app);
         schedule_status(app);
@@ -917,6 +988,7 @@ static void tab_set_active(App *app, size_t idx) {
     app->active = idx;
     app->tab = app->tabs[idx];
     app->ed = app->tab ? app->tab->ed : NULL;
+    app->on_home = false;
     if (app->tab && app->stack && app->tab->page)
         gtk_stack_set_visible_child(GTK_STACK(app->stack), app->tab->page);
     for (size_t i = 0; i < app->tab_count; i++) {
@@ -1090,20 +1162,19 @@ static void close_tab(App *app, Tab *t) {
     if (!app || !t) return;
     size_t idx = tab_index(app, t);
     if (idx == (size_t)-1) return;
+    bool was_home = app->on_home;
     if (t->ed && ate_editor_modified(t->ed)) {
         if (idx != app->active) tab_set_active(app, idx);
-        if (!confirm_discard_tab(app, t)) return;
-    }
-    if (app->tab_count <= 1) {
-        watch_disarm(t);
-        ate_editor_new_document(t->ed);
-        update_tab_label(app, t);
-        update_ui(app);
-        schedule_status(app);
-        ate_editor_focus_text(t->ed);
-        return;
+        if (!confirm_discard_tab(app, t)) {
+            if (was_home) show_home(app);
+            return;
+        }
     }
     tab_remove(app, idx);
+    if (app->tab_count == 0 || was_home) {
+        show_home(app);
+        return;
+    }
     if (app->ed) ate_editor_focus_text(app->ed);
 }
 
@@ -1114,7 +1185,7 @@ static void on_tab_clicked(GtkButton *b, gpointer data) {
     App *app = t->app;
     size_t idx = tab_index(app, t);
     if (idx == (size_t)-1) return;
-    if (idx != app->active) tab_set_active(app, idx);
+    if (app->on_home || idx != app->active) tab_set_active(app, idx);
     ate_editor_focus_text(t->ed);
 }
 
@@ -1137,7 +1208,7 @@ static void switch_tab(App *app, long delta) {
 
 static void select_tab_index(App *app, size_t idx) {
     if (!app || idx >= app->tab_count) return;
-    if (idx != app->active) tab_set_active(app, idx);
+    if (app->on_home || idx != app->active) tab_set_active(app, idx);
     if (app->ed) ate_editor_focus_text(app->ed);
 }
 
@@ -1158,7 +1229,7 @@ static bool open_path(App *app, const char *path, size_t line, size_t col) {
         bool same = cp && strcmp(cp, canon) == 0;
         g_free(cp);
         if (same) {
-            if (i != app->active) tab_set_active(app, i);
+            if (app->on_home || i != app->active) tab_set_active(app, i);
             if (line > 0)
                 ate_editor_goto_position(t->ed, line, col ? col : 1);
             update_ui(app);
@@ -1189,7 +1260,7 @@ static bool open_path(App *app, const char *path, size_t line, size_t col) {
         if (created) {
             size_t idx = tab_index(app, t);
             if (idx != (size_t)-1) tab_remove(app, idx);
-            if (app->tab_count == 0) new_tab(app);
+            if (app->tab_count == 0) show_home(app);
         }
         char *msg = g_strdup_printf("Could not open file:\n%s", err);
         show_error(app, msg);
@@ -1198,6 +1269,7 @@ static bool open_path(App *app, const char *path, size_t line, size_t col) {
         return false;
     }
     watch_arm(t, ate_editor_path(t->ed));
+    recent_add(app, ate_editor_path(t->ed));
     if (line > 0) ate_editor_goto_position(t->ed, line, col ? col : 1);
     update_tab_label(app, t);
     update_ui(app);
@@ -1218,6 +1290,8 @@ static void pui_project_changed_cb(void *user, const char *root) {
     App *app = user;
     if (!app || app->destroying || !app->pui) return;
     ate_project_ui_set_project(app->pui, root);
+    if (root && root[0]) ate_project_ui_set_sidebar_visible(app->pui, TRUE);
+    home_update_project(app);
     schedule_status(app);
 }
 
@@ -1512,7 +1586,7 @@ static void open_terminal_here(App *app) {
     if (!prog) {
         show_error(app,
                    "atlas-terminal was not found in PATH.\n"
-                   "Install ATLAS-Terminal to open folders from ATLAS Edit.");
+                   "Install ATLAS-Terminal to open folders from Lyra.");
         return;
     }
     const char *path = app->ed ? ate_editor_path(app->ed) : NULL;
@@ -1538,6 +1612,394 @@ static void open_terminal_here(App *app) {
     g_free(prog);
 }
 
+/* ---------- Home page and recent files ---------- */
+
+static char *home_short_path(const char *path) {
+    if (!path || !path[0]) return g_strdup("");
+    const char *home = g_getenv("HOME");
+    if (!home || !home[0]) home = g_get_home_dir();
+    if (home && home[0] && strncmp(path, home, strlen(home)) == 0) {
+        const char *rest = path + strlen(home);
+        if (*rest == '\0') return g_strdup("~");
+        if (*rest == '/') return g_strconcat("~", rest, NULL);
+    }
+    return g_strdup(path);
+}
+
+static char *recent_file_path(void) {
+    const char *v = getenv("ATLAS_STATE_DIR");
+    if (!v || !v[0]) v = getenv("XDG_STATE_HOME");
+    char *root = NULL;
+    if (v && v[0]) {
+        root = g_strdup(v);
+    } else {
+        const char *home = getenv("HOME");
+        if (!home || !home[0]) home = g_get_home_dir();
+        if (!home || !home[0]) return NULL;
+        root = g_build_filename(home, ".local", "state", NULL);
+    }
+    if (!root) return NULL;
+    char *dir = g_build_filename(root, "atlas-edit", NULL);
+    g_free(root);
+    if (!dir) return NULL;
+    char *path = g_build_filename(dir, "recent.txt", NULL);
+    g_free(dir);
+    return path;
+}
+
+static void recent_save(App *app) {
+    if (!app) return;
+    char *path = recent_file_path();
+    if (!path) return;
+    char *dir = g_path_get_dirname(path);
+    if (dir) g_mkdir_with_parents(dir, 0700);
+    g_free(dir);
+    GString *s = g_string_new(NULL);
+    for (size_t i = 0; i < app->nrecent; i++) {
+        g_string_append(s, app->recent[i]);
+        g_string_append_c(s, '\n');
+    }
+    if (s->len > 0) g_file_set_contents(path, s->str, (gssize)s->len, NULL);
+    g_string_free(s, TRUE);
+    g_free(path);
+}
+
+static void recent_load(App *app) {
+    if (!app) return;
+    char *path = recent_file_path();
+    if (!path) return;
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size <= 0 || st.st_size > 16384) {
+        g_free(path);
+        return;
+    }
+    char *data = NULL;
+    gsize len = 0;
+    if (!g_file_get_contents(path, &data, &len, NULL)) {
+        g_free(path);
+        return;
+    }
+    g_free(path);
+    char **lines = g_strsplit(data, "\n", -1);
+    g_free(data);
+    for (int i = 0; lines && lines[i] && app->nrecent < ATE_RECENT_MAX; i++) {
+        char *line = lines[i];
+        size_t n = strlen(line);
+        while (n > 0 && (line[n - 1] == '\r' || line[n - 1] == ' '))
+            line[--n] = '\0';
+        if (n < 2 || line[0] != '/' || n >= 1024) continue;
+        if (!g_utf8_validate(line, (gssize)n, NULL)) continue;
+        bool bad = false;
+        for (size_t k = 0; k < n; k++) {
+            unsigned char c = (unsigned char)line[k];
+            if (c < 0x20 || c == 0x7f) {
+                bad = true;
+                break;
+            }
+        }
+        if (bad) continue;
+        if (!g_file_test(line, G_FILE_TEST_IS_REGULAR)) continue;
+        char *canon = g_canonicalize_filename(line, NULL);
+        if (!canon) continue;
+        bool dup = false;
+        for (size_t k = 0; k < app->nrecent; k++) {
+            if (strcmp(app->recent[k], canon) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            g_free(canon);
+            continue;
+        }
+        app->recent[app->nrecent++] = canon;
+    }
+    g_strfreev(lines);
+}
+
+static void recent_add(App *app, const char *path) {
+    if (!app || !path || !path[0]) return;
+    char *canon = g_canonicalize_filename(path, NULL);
+    if (!canon) return;
+    size_t w = 0;
+    for (size_t i = 0; i < app->nrecent; i++) {
+        if (strcmp(app->recent[i], canon) == 0) {
+            g_free(app->recent[i]);
+            continue;
+        }
+        app->recent[w++] = app->recent[i];
+    }
+    app->nrecent = w;
+    if (app->nrecent >= ATE_RECENT_MAX) {
+        g_free(app->recent[ATE_RECENT_MAX - 1]);
+        app->nrecent = ATE_RECENT_MAX - 1;
+    }
+    for (size_t i = app->nrecent; i > 0; i--)
+        app->recent[i] = app->recent[i - 1];
+    app->recent[0] = canon;
+    app->nrecent++;
+    recent_save(app);
+    home_refresh_recent(app);
+}
+
+static void on_home_recent_clicked(GtkButton *b, gpointer data) {
+    App *app = data;
+    const char *path = g_object_get_data(G_OBJECT(b), "ate-recent-path");
+    if (app && path && path[0]) open_path(app, path, 0, 0);
+}
+
+static void home_refresh_recent(App *app) {
+    if (!app || !app->home_recent_box || !app->home_recent_section) return;
+    GList *kids =
+        gtk_container_get_children(GTK_CONTAINER(app->home_recent_box));
+    for (GList *l = kids; l; l = l->next)
+        gtk_widget_destroy(GTK_WIDGET(l->data));
+    g_list_free(kids);
+    int shown = 0;
+    for (size_t i = 0; i < app->nrecent && shown < 6; i++) {
+        const char *p = app->recent[i];
+        if (!p || !g_file_test(p, G_FILE_TEST_IS_REGULAR)) continue;
+        GtkWidget *b = gtk_button_new();
+        gtk_button_set_relief(GTK_BUTTON(b), GTK_RELIEF_NONE);
+        gtk_widget_set_tooltip_text(b, p);
+        gtk_widget_set_hexpand(b, TRUE);
+        gtk_widget_set_halign(b, GTK_ALIGN_FILL);
+        gtk_style_context_add_class(gtk_widget_get_style_context(b),
+                                    "ate-home-recent");
+        g_object_set_data_full(G_OBJECT(b), "ate-recent-path", g_strdup(p),
+                               g_free);
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+        GtkWidget *icon = gtk_image_new_from_icon_name(
+            "text-x-generic-symbolic", GTK_ICON_SIZE_BUTTON);
+        gtk_widget_set_valign(icon, GTK_ALIGN_CENTER);
+        GtkWidget *tv = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
+        gtk_widget_set_hexpand(tv, TRUE);
+        char *base = g_path_get_basename(p);
+        char *dir = g_path_get_dirname(p);
+        char *shortdir = home_short_path(dir);
+        GtkWidget *tl = gtk_label_new(base && base[0] ? base : p);
+        gtk_label_set_xalign(GTK_LABEL(tl), 0.0f);
+        gtk_label_set_ellipsize(GTK_LABEL(tl), PANGO_ELLIPSIZE_END);
+        gtk_style_context_add_class(gtk_widget_get_style_context(tl),
+                                    "ate-home-recent-title");
+        GtkWidget *sl = gtk_label_new(shortdir ? shortdir : dir);
+        gtk_label_set_xalign(GTK_LABEL(sl), 0.0f);
+        gtk_label_set_ellipsize(GTK_LABEL(sl), PANGO_ELLIPSIZE_END);
+        gtk_style_context_add_class(gtk_widget_get_style_context(sl),
+                                    "ate-home-recent-sub");
+        gtk_box_pack_start(GTK_BOX(tv), tl, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(tv), sl, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(row), icon, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(row), tv, TRUE, TRUE, 0);
+        gtk_container_add(GTK_CONTAINER(b), row);
+        g_signal_connect(b, "clicked", G_CALLBACK(on_home_recent_clicked), app);
+        gtk_box_pack_start(GTK_BOX(app->home_recent_box), b, FALSE, FALSE, 0);
+        gtk_widget_show_all(b);
+        g_free(base);
+        g_free(dir);
+        g_free(shortdir);
+        shown++;
+    }
+    GList *sec_kids =
+        gtk_container_get_children(GTK_CONTAINER(app->home_recent_section));
+    for (GList *l = sec_kids; l; l = l->next)
+        gtk_widget_show_all(GTK_WIDGET(l->data));
+    g_list_free(sec_kids);
+    gtk_widget_set_visible(app->home_recent_section, shown > 0);
+}
+
+static void home_update_project(App *app) {
+    if (!app || !app->home_project) return;
+    const char *proj = app->pui ? ate_project_ui_project(app->pui) : NULL;
+    if (proj && proj[0]) {
+        char *shortp = home_short_path(proj);
+        char *txt = g_strdup_printf("Project folder: %s   ·   Ctrl+P quick open",
+                                    shortp ? shortp : proj);
+        gtk_label_set_text(GTK_LABEL(app->home_project), txt);
+        g_free(txt);
+        g_free(shortp);
+        gtk_widget_set_visible(app->home_project, TRUE);
+    } else {
+        gtk_widget_set_visible(app->home_project, FALSE);
+    }
+}
+
+static GtkWidget *home_action_button(App *app, const char *icon_name,
+                                     const char *title, const char *sub,
+                                     GCallback cb) {
+    GtkWidget *b = gtk_button_new();
+    gtk_button_set_relief(GTK_BUTTON(b), GTK_RELIEF_NONE);
+    gtk_widget_set_hexpand(b, TRUE);
+    gtk_widget_set_halign(b, GTK_ALIGN_FILL);
+    gtk_style_context_add_class(gtk_widget_get_style_context(b),
+                                "ate-home-action");
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    GtkWidget *icon = gtk_image_new_from_icon_name(
+        icon_name, GTK_ICON_SIZE_LARGE_TOOLBAR);
+    gtk_widget_set_valign(icon, GTK_ALIGN_CENTER);
+    GtkWidget *tv = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
+    gtk_widget_set_hexpand(tv, TRUE);
+    GtkWidget *tl = gtk_label_new(title);
+    gtk_label_set_xalign(GTK_LABEL(tl), 0.0f);
+    gtk_style_context_add_class(gtk_widget_get_style_context(tl),
+                                "ate-home-action-title");
+    GtkWidget *sl = gtk_label_new(sub);
+    gtk_label_set_xalign(GTK_LABEL(sl), 0.0f);
+    gtk_style_context_add_class(gtk_widget_get_style_context(sl),
+                                "ate-home-action-sub");
+    gtk_box_pack_start(GTK_BOX(tv), tl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(tv), sl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), icon, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), tv, TRUE, TRUE, 0);
+    gtk_container_add(GTK_CONTAINER(b), row);
+    g_signal_connect(b, "clicked", cb, app);
+    return b;
+}
+
+static void on_home_new_clicked(GtkButton *b, gpointer data) {
+    (void)b;
+    new_tab(data);
+}
+
+static void on_home_open_file_clicked(GtkButton *b, gpointer data) {
+    (void)b;
+    open_dialog(data);
+}
+
+static void on_home_open_folder_clicked(GtkButton *b, gpointer data) {
+    (void)b;
+    App *app = data;
+    if (app && app->pui) ate_project_ui_choose_folder(app->pui);
+}
+
+static GtkWidget *build_home_page(App *app) {
+    GtkWidget *home = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_style_context_add_class(gtk_widget_get_style_context(home),
+                                "ate-home");
+    GtkWidget *center = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_halign(center, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(center, GTK_ALIGN_CENTER);
+    gtk_widget_set_hexpand(center, TRUE);
+    gtk_widget_set_vexpand(center, TRUE);
+    gtk_box_pack_start(GTK_BOX(home), center, TRUE, TRUE, 0);
+
+    GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 16);
+    gtk_style_context_add_class(gtk_widget_get_style_context(card),
+                                "ate-home-card");
+    gtk_widget_set_size_request(card, 620, -1);
+    gtk_box_pack_start(GTK_BOX(center), card, FALSE, FALSE, 0);
+
+    GtkWidget *head = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
+    GtkWidget *logo = gtk_image_new_from_icon_name("accessories-text-editor",
+                                                   GTK_ICON_SIZE_DIALOG);
+    gtk_widget_set_valign(logo, GTK_ALIGN_CENTER);
+    gtk_style_context_add_class(gtk_widget_get_style_context(logo),
+                                "ate-home-logo");
+    GtkWidget *htext = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+    GtkWidget *htitle = gtk_label_new("What would you like to edit?");
+    gtk_label_set_xalign(GTK_LABEL(htitle), 0.0f);
+    gtk_style_context_add_class(gtk_widget_get_style_context(htitle),
+                                "ate-home-title");
+    GtkWidget *hsub = gtk_label_new(
+        "Open a file, start a new document, or choose a project folder.");
+    gtk_label_set_line_wrap(GTK_LABEL(hsub), TRUE);
+    gtk_label_set_line_wrap_mode(GTK_LABEL(hsub), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_xalign(GTK_LABEL(hsub), 0.0f);
+    gtk_style_context_add_class(gtk_widget_get_style_context(hsub),
+                                "ate-home-sub");
+    gtk_box_pack_start(GTK_BOX(htext), htitle, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(htext), hsub, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(head), logo, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(head), htext, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(card), head, FALSE, FALSE, 0);
+
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    GtkWidget *bnew = home_action_button(
+        app, "document-new-symbolic", "New File",
+        "Start with an empty document", G_CALLBACK(on_home_new_clicked));
+    gtk_widget_set_tooltip_text(bnew, "New file (Ctrl+N)");
+    app->home_new_btn = bnew;
+    gtk_box_pack_start(GTK_BOX(actions), bnew, FALSE, FALSE, 0);
+    GtkWidget *bopen = home_action_button(
+        app, "document-open-symbolic", "Open File…", "Pick a file from disk",
+        G_CALLBACK(on_home_open_file_clicked));
+    gtk_widget_set_tooltip_text(bopen, "Open file (Ctrl+O)");
+    gtk_box_pack_start(GTK_BOX(actions), bopen, FALSE, FALSE, 0);
+    GtkWidget *bfolder = home_action_button(
+        app, "folder-open-symbolic", "Open Folder…",
+        "Work with a project in the sidebar",
+        G_CALLBACK(on_home_open_folder_clicked));
+    gtk_widget_set_tooltip_text(bfolder, "Open folder as project");
+    gtk_box_pack_start(GTK_BOX(actions), bfolder, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card), actions, FALSE, FALSE, 0);
+
+    app->home_project = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(app->home_project), 0.0f);
+    gtk_label_set_ellipsize(GTK_LABEL(app->home_project),
+                            PANGO_ELLIPSIZE_MIDDLE);
+    gtk_style_context_add_class(gtk_widget_get_style_context(app->home_project),
+                                "ate-home-project");
+    gtk_widget_set_no_show_all(app->home_project, TRUE);
+    gtk_box_pack_start(GTK_BOX(card), app->home_project, FALSE, FALSE, 0);
+
+    app->home_recent_section = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    GtkWidget *sech = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *secicon = gtk_image_new_from_icon_name(
+        "document-open-recent-symbolic", GTK_ICON_SIZE_MENU);
+    GtkWidget *seclabel = gtk_label_new("RECENT");
+    gtk_label_set_xalign(GTK_LABEL(seclabel), 0.0f);
+    gtk_style_context_add_class(gtk_widget_get_style_context(seclabel),
+                                "ate-home-section");
+    gtk_box_pack_start(GTK_BOX(sech), secicon, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(sech), seclabel, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(app->home_recent_section), sech, FALSE, FALSE,
+                       0);
+    app->home_recent_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    gtk_box_pack_start(GTK_BOX(app->home_recent_section), app->home_recent_box,
+                       FALSE, FALSE, 0);
+    gtk_widget_set_no_show_all(app->home_recent_section, TRUE);
+    gtk_box_pack_start(GTK_BOX(card), app->home_recent_section, FALSE, FALSE, 0);
+
+    GtkWidget *hint = gtk_label_new(
+        "Ctrl+N new  ·  Ctrl+O open  ·  Ctrl+P quick open");
+    gtk_label_set_xalign(GTK_LABEL(hint), 0.0f);
+    gtk_style_context_add_class(gtk_widget_get_style_context(hint),
+                                "ate-home-hint");
+    gtk_box_pack_start(GTK_BOX(card), hint, FALSE, FALSE, 0);
+
+    home_refresh_recent(app);
+    home_update_project(app);
+    return home;
+}
+
+static void show_home(App *app) {
+    if (!app || !app->home_page) return;
+    app->on_home = true;
+    app->tab = NULL;
+    app->ed = NULL;
+    if (app->pui) {
+        if (ate_project_ui_quick_open_visible(app->pui))
+            ate_project_ui_hide_quick_open(app->pui);
+        if (ate_project_ui_search_visible(app->pui))
+            ate_project_ui_hide_search(app->pui);
+    }
+    if (app->find_revealer)
+        gtk_revealer_set_reveal_child(GTK_REVEALER(app->find_revealer), FALSE);
+    for (size_t i = 0; i < app->tab_count; i++) {
+        Tab *t = app->tabs[i];
+        if (t && t->tab_holder)
+            gtk_style_context_remove_class(
+                gtk_widget_get_style_context(t->tab_holder), "ate-tab-active");
+    }
+    if (app->stack)
+        gtk_stack_set_visible_child(GTK_STACK(app->stack), app->home_page);
+    home_refresh_recent(app);
+    home_update_project(app);
+    update_ui(app);
+    schedule_status(app);
+    gtk_widget_child_focus(app->home_page, GTK_DIR_TAB_FORWARD);
+}
+
 /* ---------- Menus and shortcuts ---------- */
 
 static void on_theme_clicked(GtkButton *b, gpointer data) {
@@ -1554,7 +2016,11 @@ static void popover_action(GtkButton *b, gpointer data);
 
 static void menu_action(App *app, const char *id) {
     if (!id) return;
-    if (!strcmp(id, "newtab")) {
+    if (!strcmp(id, "home")) {
+        show_home(app);
+    } else if (!strcmp(id, "openfile")) {
+        open_dialog(app);
+    } else if (!strcmp(id, "newtab")) {
         new_tab(app);
     } else if (!strcmp(id, "openfolder")) {
         if (app->pui) ate_project_ui_choose_folder(app->pui);
@@ -1584,11 +2050,11 @@ static void menu_action(App *app, const char *id) {
         GtkWidget *d = gtk_about_dialog_new();
         style_dialog(d);
         gtk_window_set_transient_for(GTK_WINDOW(d), GTK_WINDOW(app->window));
-        gtk_about_dialog_set_program_name(GTK_ABOUT_DIALOG(d), "ATLAS Edit");
+        gtk_about_dialog_set_program_name(GTK_ABOUT_DIALOG(d), "Lyra");
         gtk_about_dialog_set_version(GTK_ABOUT_DIALOG(d), ATE_VERSION);
         gtk_about_dialog_set_comments(
             GTK_ABOUT_DIALOG(d),
-            "A fast, lightweight tabbed text editor with its own buffer and Cairo renderer.");
+            "A tabbed ATLAS text editor with its own buffer, highlighter and Cairo renderer.");
         gtk_about_dialog_set_license_type(GTK_ABOUT_DIALOG(d), GTK_LICENSE_MIT_X11);
         gtk_about_dialog_set_logo_icon_name(GTK_ABOUT_DIALOG(d),
                                             "accessories-text-editor");
@@ -1637,7 +2103,9 @@ static GtkWidget *build_popover(App *app) {
     GtkWidget *sep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
     gtk_style_context_add_class(gtk_widget_get_style_context(sep), "ate-menu-sep");
     gtk_box_pack_start(GTK_BOX(box), sep, FALSE, FALSE, 2);
+    menu_button(app, box, "Home", "home");
     menu_button(app, box, "New Tab", "newtab");
+    menu_button(app, box, "Open File…  (Ctrl+O)", "openfile");
     menu_button(app, box, "Open Folder…", "openfolder");
     menu_button(app, box, "Quick Open…  (Ctrl+P)", "quickopen");
     menu_button(app, box, "Search in Project…  (Ctrl+Shift+F)", "projectsearch");
@@ -1653,7 +2121,7 @@ static GtkWidget *build_popover(App *app) {
     menu_button(app, box, "Toggle Comment", "comment");
     menu_button(app, box, "Duplicate Line", "duplicate");
     menu_button(app, box, "Open Terminal Here", "terminal");
-    menu_button(app, box, "About ATLAS Edit", "about");
+    menu_button(app, box, "About Lyra", "about");
     gtk_widget_show_all(box);
     gtk_container_add(GTK_CONTAINER(pop), box);
     update_theme_buttons(app);
@@ -1802,6 +2270,11 @@ static void on_destroy(GtkWidget *w, gpointer data) {
     app->active = 0;
     app->tab = NULL;
     app->ed = NULL;
+    for (size_t i = 0; i < app->nrecent; i++) {
+        g_free(app->recent[i]);
+        app->recent[i] = NULL;
+    }
+    app->nrecent = 0;
     if (app->pui) {
         ate_project_ui_free(app->pui);
         app->pui = NULL;
@@ -1866,9 +2339,8 @@ static void build_window(App *app) {
     gtk_style_context_add_class(gtk_widget_get_style_context(app->window),
                                 "ate-window");
     gtk_window_set_default_size(GTK_WINDOW(app->window), 1120, 740);
-    gtk_window_set_title(GTK_WINDOW(app->window), "ATLAS Edit");
-    gtk_window_set_icon_name(GTK_WINDOW(app->window),
-                             "accessories-text-editor");
+    gtk_window_set_title(GTK_WINDOW(app->window), "Lyra");
+    gtk_window_set_icon_name(GTK_WINDOW(app->window), "atlas-edit");
     g_signal_connect(app->window, "delete-event", G_CALLBACK(on_delete_event),
                      app);
     g_signal_connect(app->window, "destroy", G_CALLBACK(on_destroy), app);
@@ -1983,6 +2455,8 @@ static void build_window(App *app) {
     gtk_widget_set_vexpand(app->stack, TRUE);
     gtk_widget_set_hexpand(app->stack, TRUE);
     gtk_box_pack_start(GTK_BOX(mainv), app->stack, TRUE, TRUE, 0);
+    app->home_page = build_home_page(app);
+    gtk_stack_add_named(GTK_STACK(app->stack), app->home_page, "home");
 
     app->find_revealer = gtk_revealer_new();
     gtk_revealer_set_transition_type(GTK_REVEALER(app->find_revealer),
@@ -2094,7 +2568,7 @@ static void build_window(App *app) {
 }
 
 static void print_usage(const char *prog) {
-    printf("ATLAS Edit %s — lightweight tabbed text editor\n"
+    printf("Lyra (atlas-edit) %s — tabbed text editor for the ATLAS desktop\n"
            "Usage: %s [options] [file...]\n\n"
            "Options:\n"
            "  --project DIR      open DIR as the project (sidebar, quick open,\n"
@@ -2106,9 +2580,10 @@ static void print_usage(const char *prog) {
            "  --mesh [--json]    print sibling ATLAS constellation nodes\n"
            "  --version          print version\n"
            "  --help             show this help\n\n"
-           "Tabs: Ctrl+T / Ctrl+W new/close, Ctrl+Tab / Ctrl+Shift+Tab switch,\n"
-           "Alt+1..9 select a tab, Ctrl+P quick open, Ctrl+Shift+F project search,\n"
-           "Ctrl+B toggle sidebar.\n",
+           "Starting with no file shows the Lyra home page (New File, Open File,\n"
+           "Open Folder, recent files). Tabs: Ctrl+T / Ctrl+W new/close,\n"
+           "Ctrl+Tab / Ctrl+Shift+Tab switch, Alt+1..9 select a tab, Ctrl+P quick\n"
+           "open, Ctrl+Shift+F project search, Ctrl+B toggle sidebar.\n",
            ATE_VERSION, prog);
 }
 
@@ -2198,6 +2673,7 @@ int main(int argc, char **argv) {
     config_load(&app.cfg);
     if (theme_override) snprintf(app.cfg.theme, sizeof app.cfg.theme, "%s", theme_override);
     app.theme = ate_theme_get(app.cfg.theme);
+    recent_load(&app);
 
     app.css = gtk_css_provider_new();
     gtk_style_context_add_provider_for_screen(
@@ -2311,9 +2787,12 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (app.tab_count == 0) new_tab(&app);
-    if (goto_line > 0 && app.ed) ate_editor_goto_line(app.ed, (size_t)goto_line);
-    if (app.ed) ate_editor_focus_text(app.ed);
+    if (app.tab_count == 0)
+        show_home(&app);
+    else if (app.ed)
+        ate_editor_focus_text(app.ed);
+    if (goto_line > 0 && app.ed)
+        ate_editor_goto_line(app.ed, (size_t)goto_line);
 
     gtk_main();
     if (app.css) g_object_unref(app.css);

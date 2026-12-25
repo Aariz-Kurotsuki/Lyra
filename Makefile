@@ -16,7 +16,7 @@ CORE_SRC := src/core/buffer.c src/core/fileio.c src/core/highlight.c \
 	src/core/status.c src/core/project.c
 UI_SRC := src/ui/theme.c src/ui/editor.c src/ui/project_ui.c src/ui/main.c
 
-.PHONY: all test clean install
+.PHONY: all test clean install uninstall
 
 all: atlas-edit
 
@@ -40,3 +40,10 @@ clean:
 PREFIX ?= /usr/local
 install: atlas-edit
 	install -Dm755 atlas-edit $(DESTDIR)$(PREFIX)/bin/atlas-edit
+	install -Dm644 data/atlas-edit.desktop $(DESTDIR)$(PREFIX)/share/applications/atlas-edit.desktop
+	install -Dm644 data/atlas-edit.svg $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/atlas-edit.svg
+
+uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/bin/atlas-edit \
+	      $(DESTDIR)$(PREFIX)/share/applications/atlas-edit.desktop \
+	      $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/atlas-edit.svg

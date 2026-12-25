@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Lyra
+GenericName=Text Editor
+Comment=Tabbed ATLAS text editor with own buffer, highlighter and themes
+Exec=atlas-edit %F
+TryExec=atlas-edit
+Icon=atlas-edit
+Terminal=false
+Categories=Utility;TextEditor;Development;GTK;
+MimeType=text/plain;
+StartupNotify=true

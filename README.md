@@ -1,19 +1,26 @@
-# ATLAS Edit
+# Lyra
 
-A small, fast text editor for the ATLAS desktop, written from scratch in C99.
+Lyra is the ATLAS text editor, built in C99 with GTK3, Cairo and Pango.
 
-![ATLAS Edit showing tabs, the project sidebar and project search results](docs/atlas-edit.png)
+![Lyra showing tabs, the project sidebar and project search results](docs/atlas-edit.png)
 
-![ATLAS Edit quick open overlay filtering project files](docs/atlas-edit-quick-open.png)
+![Lyra quick open overlay filtering project files](docs/atlas-edit-quick-open.png)
 
-ATLAS Edit does not wrap GtkSourceView or any other editor widget. The text
-buffer, undo system, syntax highlighter, file I/O and Cairo/Pango renderer are
-its own, in a few thousand lines of readable C with only GTK3, Cairo and Pango
-as dependencies.
+Lyra's text buffer, undo system, syntax highlighter, file I/O and Cairo/Pango
+renderer are its own C modules, with only GTK3, Cairo and Pango as dependencies.
 
 ## What makes it different
 
-- **Own renderer and buffer** — instant startup, no heavy editor framework.
+- **Own renderer and buffer** — Lyra paints its text with Cairo/Pango and keeps
+  its own buffer and undo history.
+- **Home page** — launching with no file shows Lyra's home card: New File, Open
+  File…, Open Folder…, the current project folder and a list of recent files.
+  The **Home** menu item returns to it without closing open tabs, and closing
+  the last tab brings it back.
+- **Recent files** — up to 8 recently opened or saved files are kept in
+  `$XDG_STATE_HOME/atlas-edit/recent.txt` (else
+  `~/.local/state/atlas-edit/recent.txt`, or under `$ATLAS_STATE_DIR`); the
+  home page shows up to 6 that still exist as regular files.
 - **Tabs** — up to 32 open files with per-tab unsaved markers, close buttons,
   `Ctrl+Tab` switching, `Alt+1..9` selection and a reusable blank tab.
 - **Project sidebar** — lazy one-level folder listing with real file-type
@@ -34,8 +41,7 @@ as dependencies.
 - **Find & Replace** — literal in-file find with live match count, and a
   replace-all that undoes in one step.
 - **Constellation mesh readout** — a passive status-bar view of live sibling
-  nodes (ATLAS Terminal, ATEX, AT-Find, ATLAS Disk, ATLAS Monitor) with no
-  polling.
+  nodes (ATLAS Terminal, ATEX, AT-Find, Quasar, Orion) with no polling.
 - **External change handling** — an event-driven file watch per tab (no
   polling): unchanged buffers reload automatically, while unsaved edits get a
   Reload/Dismiss banner instead of a silent overwrite.
@@ -55,14 +61,19 @@ make test
 sudo make install
 ```
 
-The binary installs to `/usr/local/bin/atlas-edit`. Remove it with
-`sudo rm /usr/local/bin/atlas-edit`. `make clean` removes local build output.
+The binary installs to `/usr/local/bin/atlas-edit`, with the desktop entry
+and scalable icon under `/usr/local/share`. Remove them with
+`sudo make uninstall`. `make clean` removes local build output.
+
+Lyra keeps the internal names `atlas-edit` (binary, desktop file, config,
+cache/state directories and constellation node id) for compatibility; Lyra is
+the user-facing name.
 
 ## Use it
 
 ```sh
-atlas-edit                       # restore the last session, or an empty tab
-atlas-edit --no-restore          # start with a blank tab
+atlas-edit                       # restore the last session, or show the home page
+atlas-edit --no-restore          # start on the home page
 atlas-edit file.c                # open a file (or create it on first save)
 atlas-edit a.c b.h               # open several files in tabs
 atlas-edit --project ~/src/app   # open a project folder in the sidebar
@@ -77,14 +88,15 @@ file's folder. `--project DIR` shows the sidebar; `Ctrl+B` toggles it. Missing
 files open as a new buffer with that path, so the first save writes there. You
 can also drag files onto the window.
 
-If an open file changes on disk, ATLAS Edit reloads it automatically when the
+If an open file changes on disk, Lyra reloads it automatically when the
 buffer has no unsaved edits. If you have unsaved edits, a banner asks before
 reloading (discarding your changes) or lets you dismiss the notice and keep
-your buffer. Atomic saves made by ATLAS Edit itself do not trigger the banner.
+your buffer. Atomic saves made by Lyra itself do not trigger the banner.
 A deleted file shows a notice and keeps your buffer; saving recreates it.
 Reloading replaces the buffer and resets its undo history.
 
-With no file argument, ATLAS Edit restores the saved session (up to 32 tabs
+With no file argument, Lyra shows the home page when there are no tabs to
+restore, and otherwise restores the saved session (up to 32 tabs
 with cursor line/column, the active tab, the project folder and whether the
 sidebar was visible) from `$XDG_STATE_HOME/atlas-edit/session.json` (else
 `~/.local/state/atlas-edit/session.json`, or under `$ATLAS_STATE_DIR`).
@@ -102,7 +114,7 @@ restores the project and sidebar.
 | Action | Keys |
 | --- | --- |
 | New tab / Open / Save / Save As | `Ctrl+T` or `Ctrl+N` / `Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S` |
-| Close tab | `Ctrl+W` (last tab resets to a fresh untitled tab) |
+| Close tab | `Ctrl+W` (closing the last tab returns to the home page) |
 | Next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` (also `Ctrl+Page_Down` / `Ctrl+Page_Up`) |
 | Select tab 1–9 | `Alt+1` … `Alt+9` |
 | Quick open | `Ctrl+P`, type to filter, `Up`/`Down` choose, `Enter` opens, `Esc` closes |
@@ -137,10 +149,10 @@ binary-looking files skipped) one small step at a time, so the window stays
 responsive.
 
 The header buttons are Sidebar, New, Open, Save and Quick Open; the menu has
-theme selection, New Tab, Open Folder…, Quick Open, Search in Project, Toggle
-Sidebar, Close Tab, Save As, Find, Replace, Go to Line, Toggle Comment,
-Duplicate Line, **Open Terminal Here** (starts `atlas-terminal` in the file's
-folder when it is installed) and About. The find bar shows a live match count;
+theme selection, Home, New Tab, Open File…, Open Folder…, Quick Open, Search in
+Project, Toggle Sidebar, Close Tab, Save As, Find, Replace, Go to Line, Toggle
+Comment, Duplicate Line, **Open Terminal Here** (starts `atlas-terminal` in the
+file's folder when it is installed) and About Lyra. The find bar shows a live match count;
 **Replace All** replaces every literal match as one undoable edit and never
 merges with your next typing run.
 
@@ -166,7 +178,8 @@ restore_session=true
 
 ## Integration
 
-ATLAS Edit is a node in the ATLAS constellation (contract v1).
+Lyra is a node in the ATLAS constellation (contract v1) under the node id
+`atlas-edit`.
 
 **Publishes:** `<cache>/atlas-edit/status.json` (cache = `$ATLAS_CACHE_DIR`,
 else `$XDG_CACHE_HOME`, else `~/.cache`), written atomically about 180 ms after
@@ -194,8 +207,9 @@ edits, cursor moves or theme changes and removed on exit.
 `col` counts characters for display.
 
 **Reads (optional):** contract-v1 `status.json` files of sibling nodes from the
-same cache root — `atlas-terminal`, `atex`, `atfind`, `atlas-disk` and
-`atlas-monitor`. A missing file, bad JSON, mismatched node id or dead `pid` is
+same cache root — ATLAS Terminal (`atlas-terminal`), ATEX (`atex`), AT-Find
+(`atfind`), Quasar (`atlas-disk`) and Orion (`atlas-monitor`). A missing file,
+bad JSON, mismatched node id or dead `pid` is
 treated as absent; AT-Find publishes index state without a pid. Present nodes
 appear in the status bar (with full details in the tooltip), refreshed at
 startup and when the window gains focus —
@@ -215,7 +229,7 @@ atlas-edit --status --json
 
 This prints the current status file, or
 `{"node":"atlas-edit","contract":1,"version":"0.5.0","present":false}` when
-ATLAS Edit is not running. Treat the file as absent if the process is gone or
+Lyra is not running. Treat the file as absent if the process is gone or
 the JSON is invalid.
 
 ## Limitations in 0.5.0
