@@ -10,7 +10,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#define ATE_SESSION_READ_MAX (16 * 1024)
+#define ATE_SESSION_READ_MAX (64 * 1024)
 #define ATE_SESSION_POS_MAX 100000000ULL
 
 static char *dup_str(const char *s) {
@@ -82,6 +82,16 @@ static bool parse_pos(const char *tok, size_t *out) {
     return true;
 }
 
+static bool parse_index(const char *tok, size_t *out) {
+    if (!tok || !tok[0] || tok[0] == '-' || tok[0] == '+') return false;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(tok, &end, 10);
+    if (errno || !end || *end || v > ATE_SESSION_MAX_TABS) return false;
+    *out = (size_t)v;
+    return true;
+}
+
 static bool valid_abs_path(const char *path) {
     if (!path || path[0] != '/') return false;
     size_t n = strlen(path);
@@ -90,6 +100,155 @@ static bool valid_abs_path(const char *path) {
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)path[i];
         if (c < 0x20 || c == 0x7f) return false;
+    }
+    return true;
+}
+
+static const char *skip_ws(const char *p) {
+    while (p && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+    return p;
+}
+
+/* Parses a JSON array of {"path","line","col"} tab objects from a raw value
+ * token already extracted by the flat-object helper. */
+static bool parse_tabs(const char *raw, AteSession *out) {
+    if (!raw) return false;
+    const char *p = skip_ws(raw);
+    if (*p != '[') return false;
+    p = skip_ws(p + 1);
+    if (*p == ']') {
+        p = skip_ws(p + 1);
+        return *p == '\0';
+    }
+    for (;;) {
+        p = skip_ws(p);
+        if (*p != '{') return false;
+        const char *start = p;
+        const char *q = p;
+        int depth = 0;
+        bool in_str = false;
+        bool ended = false;
+        for (; *q; q++) {
+            char c = *q;
+            if (in_str) {
+                if (c == '\\') {
+                    if (!q[1]) return false;
+                    q++;
+                } else if (c == '"') {
+                    in_str = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                in_str = true;
+            } else if (c == '{') {
+                depth++;
+                if (depth > 8) return false;
+            } else if (c == '}') {
+                depth--;
+                if (depth == 0) {
+                    q++;
+                    ended = true;
+                    break;
+                }
+                if (depth < 0) return false;
+            }
+        }
+        if (!ended) return false;
+        size_t objlen = (size_t)(q - start);
+        if (objlen >= ATE_SESSION_READ_MAX) return false;
+        char *obj = malloc(objlen + 1);
+        if (!obj) return false;
+        memcpy(obj, start, objlen);
+        obj[objlen] = '\0';
+        bool ok = false;
+        size_t line = 0, col = 0;
+        char pbuf[1024] = "";
+        char ltok[32] = "";
+        char ctok[32] = "";
+        if (ate_json_get_field_exact(obj, "path", pbuf, sizeof pbuf) &&
+            valid_abs_path(pbuf) &&
+            ate_json_get_field_exact(obj, "line", ltok, sizeof ltok) &&
+            ate_json_get_field_exact(obj, "col", ctok, sizeof ctok) &&
+            parse_pos(ltok, &line) && parse_pos(ctok, &col))
+            ok = true;
+        free(obj);
+        if (!ok || out->tab_count >= ATE_SESSION_MAX_TABS) return false;
+        AteSessionTab *t = &out->tabs[out->tab_count++];
+        memcpy(t->path, pbuf, strlen(pbuf) + 1);
+        t->line = line;
+        t->col = col;
+        p = skip_ws(q);
+        if (*p == ',') {
+            p++;
+            continue;
+        }
+        if (*p == ']') {
+            p = skip_ws(p + 1);
+            return *p == '\0';
+        }
+        return false;
+    }
+}
+
+static bool parse_version1(const char *data, AteSession *out) {
+    char pbuf[1024] = "";
+    char line_tok[32] = "";
+    char col_tok[32] = "";
+    size_t line = 0, col = 0;
+    if (!ate_json_get_field_exact(data, "path", pbuf, sizeof pbuf) ||
+        !valid_abs_path(pbuf) ||
+        !ate_json_get_field_exact(data, "line", line_tok, sizeof line_tok) ||
+        !ate_json_get_field_exact(data, "col", col_tok, sizeof col_tok) ||
+        !parse_pos(line_tok, &line) || !parse_pos(col_tok, &col))
+        return false;
+    out->tabs[0].line = line;
+    out->tabs[0].col = col;
+    memcpy(out->tabs[0].path, pbuf, strlen(pbuf) + 1);
+    out->tab_count = 1;
+    out->active = 0;
+    return true;
+}
+
+static bool parse_version2(const char *data, AteSession *out, char *big,
+                           size_t bigsz) {
+    if (!ate_json_get_field(data, "tabs", big, bigsz) ||
+        !parse_tabs(big, out))
+        return false;
+    if (out->tab_count > ATE_SESSION_MAX_TABS) return false;
+    char active_tok[32] = "";
+    if (!ate_json_get_field_exact(data, "active", active_tok,
+                                  sizeof active_tok))
+        return false;
+    size_t active = 0;
+    if (!parse_index(active_tok, &active)) return false;
+    if (out->tab_count == 0) {
+        if (active != 0) return false;
+    } else if (active >= out->tab_count) {
+        return false;
+    }
+    out->active = active;
+    {
+        char proj[2048] = "";
+        if (ate_json_get_field(data, "project", proj, sizeof proj)) {
+            size_t plen = strlen(proj);
+            if (plen > 0) {
+                if (plen >= sizeof out->project || !valid_abs_path(proj))
+                    return false;
+                memcpy(out->project, proj, plen + 1);
+            }
+        }
+    }
+    {
+        char sb[16] = "";
+        if (ate_json_get_field(data, "sidebar", sb, sizeof sb)) {
+            if (strcmp(sb, "true") == 0)
+                out->sidebar = true;
+            else if (strcmp(sb, "false") == 0)
+                out->sidebar = false;
+            else
+                return false;
+        }
     }
     return true;
 }
@@ -106,24 +265,17 @@ bool ate_session_load_root(AteSession *out, const char *state_root_dir) {
     free(path);
     if (rc != 0 || !data) return false;
 
+    char *big = malloc(ATE_SESSION_READ_MAX + 2);
     bool ok = false;
-    char ver[16] = "";
-    char pbuf[sizeof out->path] = "";
-    char line_tok[32] = "";
-    char col_tok[32] = "";
-    if (ate_json_get_field_exact(data, "version", ver, sizeof ver) &&
-        strcmp(ver, "1") == 0 &&
-        ate_json_get_field_exact(data, "path", pbuf, sizeof pbuf) &&
-        valid_abs_path(pbuf) &&
-        ate_json_get_field_exact(data, "line", line_tok, sizeof line_tok) &&
-        ate_json_get_field_exact(data, "col", col_tok, sizeof col_tok)) {
-        size_t line = 0, col = 0;
-        if (parse_pos(line_tok, &line) && parse_pos(col_tok, &col)) {
-            memcpy(out->path, pbuf, strlen(pbuf) + 1);
-            out->line = line;
-            out->col = col;
-            ok = true;
+    if (big) {
+        char ver[16] = "";
+        if (ate_json_get_field_exact(data, "version", ver, sizeof ver)) {
+            if (strcmp(ver, "1") == 0)
+                ok = parse_version1(data, out);
+            else if (strcmp(ver, "2") == 0)
+                ok = parse_version2(data, out, big, ATE_SESSION_READ_MAX + 2);
         }
+        free(big);
     }
     free(data);
     if (!ok) memset(out, 0, sizeof *out);
@@ -140,8 +292,32 @@ bool ate_session_load(AteSession *out) {
 bool ate_session_save_root(const AteSession *s, const char *state_root_dir,
                            char *err, size_t errsz) {
     if (err && errsz) err[0] = '\0';
-    if (!s || !valid_abs_path(s->path) || s->line == 0 || s->col == 0 ||
-        s->line > ATE_SESSION_POS_MAX || s->col > ATE_SESSION_POS_MAX) {
+    if (!s || s->tab_count > ATE_SESSION_MAX_TABS) {
+        if (err && errsz) snprintf(err, errsz, "invalid session state");
+        return false;
+    }
+    if (s->tab_count == 0 && s->project[0] == '\0') {
+        if (err && errsz) snprintf(err, errsz, "invalid session state");
+        return false;
+    }
+    if (s->tab_count == 0) {
+        if (s->active != 0) {
+            if (err && errsz) snprintf(err, errsz, "invalid session state");
+            return false;
+        }
+    } else if (s->active >= s->tab_count) {
+        if (err && errsz) snprintf(err, errsz, "invalid session state");
+        return false;
+    }
+    for (size_t i = 0; i < s->tab_count; i++) {
+        const AteSessionTab *t = &s->tabs[i];
+        if (!valid_abs_path(t->path) || t->line == 0 || t->col == 0 ||
+            t->line > ATE_SESSION_POS_MAX || t->col > ATE_SESSION_POS_MAX) {
+            if (err && errsz) snprintf(err, errsz, "invalid session state");
+            return false;
+        }
+    }
+    if (s->project[0] && !valid_abs_path(s->project)) {
         if (err && errsz) snprintf(err, errsz, "invalid session state");
         return false;
     }
@@ -152,8 +328,7 @@ bool ate_session_save_root(const AteSession *s, const char *state_root_dir,
     }
     if (ate_mkdir_p(dir, 0700) != 0) {
         int e = errno;
-        if (err && errsz)
-            snprintf(err, errsz, "%s: %s", dir, strerror(e));
+        if (err && errsz) snprintf(err, errsz, "%s: %s", dir, strerror(e));
         free(dir);
         return false;
     }
@@ -171,13 +346,21 @@ bool ate_session_save_root(const AteSession *s, const char *state_root_dir,
         if (err && errsz) snprintf(err, errsz, "out of memory");
         return false;
     }
-    fputs("{\"version\":1,\"path\":", f);
-    ate_json_write_string(f, s->path);
-    fputs(",\"line\":", f);
-    fprintf(f, "%zu", s->line);
-    fputs(",\"col\":", f);
-    fprintf(f, "%zu", s->col);
-    fputs("}\n", f);
+    fputs("{\"version\":2,\"tabs\":[", f);
+    for (size_t i = 0; i < s->tab_count; i++) {
+        const AteSessionTab *t = &s->tabs[i];
+        if (i) fputc(',', f);
+        fputs("{\"path\":", f);
+        ate_json_write_string(f, t->path);
+        fputs(",\"line\":", f);
+        fprintf(f, "%zu", t->line);
+        fputs(",\"col\":", f);
+        fprintf(f, "%zu", t->col);
+        fputc('}', f);
+    }
+    fprintf(f, "],\"active\":%zu,\"project\":", s->active);
+    ate_json_write_string(f, s->project);
+    fprintf(f, ",\"sidebar\":%s}\n", s->sidebar ? "true" : "false");
     if (fclose(f) != 0) {
         free(buf);
         free(path);

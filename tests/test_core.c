@@ -3,6 +3,7 @@
 #include "core/highlight.h"
 #include "core/json.h"
 #include "core/mesh.h"
+#include "core/project.h"
 #include "core/session.h"
 #include "core/search.h"
 #include "core/status.h"
@@ -561,53 +562,300 @@ static void test_mesh(void) {
     rmdir(dir);
 }
 
+static void test_project(void) {
+    char tmpl[] = "/tmp/atlas-edit-project-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+    if (!dir) return;
+    char p[700];
+    snprintf(p, sizeof p, "%s/sub/deep", dir);
+    CHECK(ate_mkdir_p(p, 0700) == 0);
+    snprintf(p, sizeof p, "%s/build", dir);
+    CHECK(ate_mkdir_p(p, 0700) == 0);
+    snprintf(p, sizeof p, "%s/node_modules", dir);
+    CHECK(ate_mkdir_p(p, 0700) == 0);
+
+#define WROOT(rel, text)                                                    \
+    do {                                                                    \
+        snprintf(p, sizeof p, "%s/%s", dir, rel);                           \
+        write_text_file(p, text);                                           \
+    } while (0)
+    WROOT("main.c",
+          "int main(void) {\n  const char *needle = \"MAGIC_NEEDLE\";\n"
+          "  return 0;\n}\n");
+    WROOT("README.md", "readme Needle case\n");
+    WROOT(".hidden.c", "MAGIC_NEEDLE\n");
+    WROOT("sub/a.c", "// MAGIC_NEEDLE here\nint x;\nMAGIC_NEEDLE twice\n");
+    WROOT("sub/deep/b.txt", "deep magic_needle\n");
+    WROOT("build/gen.c", "MAGIC_NEEDLE\n");
+    WROOT("node_modules/x.js", "MAGIC_NEEDLE\n");
+    WROOT("main.o", "MAGIC_NEEDLE\n");
+    snprintf(p, sizeof p, "%s/binary.bin", dir);
+    FILE *bf = fopen(p, "wb");
+    if (bf) {
+        const char raw[] = "MAGIC_NEEDLE\0 tail\n";
+        fwrite(raw, 1, sizeof raw - 1, bf);
+        fclose(bf);
+    }
+    snprintf(p, sizeof p, "%s/linkdir", dir);
+    CHECK(symlink(dir, p) == 0);
+    snprintf(p, sizeof p, "%s/linkfile", dir);
+    CHECK(symlink("main.c", p) == 0);
+
+    /* Lazy single-level listing: folders first, ignored/hidden/symlinks out. */
+    AteProjectDirList dl;
+    char err[256] = "";
+    CHECK(ate_project_list_dir(dir, "", 0, &dl, err, sizeof err) == 0);
+    CHECK(dl.count == 5 && !dl.truncated);
+    const char *want_root[] = {"sub", "binary.bin", "main.c", "main.o",
+                               "README.md"};
+    for (size_t i = 0; i < 5 && i < dl.count; i++)
+        CHECK(!strcmp(dl.names[i], want_root[i]));
+    CHECK(dl.count == 5 && dl.is_dir[0] && !dl.is_dir[1]);
+    ate_project_dir_free(&dl);
+    CHECK(ate_project_list_dir(dir, "", 2, &dl, NULL, 0) == 0);
+    CHECK(dl.count == 2 && dl.truncated);
+    ate_project_dir_free(&dl);
+    CHECK(ate_project_list_dir(dir, "sub", 0, &dl, NULL, 0) == 0);
+    CHECK(dl.count == 2 && dl.is_dir[0] && !strcmp(dl.names[0], "deep"));
+    CHECK(!dl.is_dir[1] && !strcmp(dl.names[1], "a.c"));
+    ate_project_dir_free(&dl);
+    CHECK(ate_project_list_dir(dir, "../x", 0, &dl, NULL, 0) != 0);
+    CHECK(ate_project_list_dir(dir, "/etc", 0, &dl, NULL, 0) != 0);
+    CHECK(ate_project_list_dir("relative", "", 0, &dl, NULL, 0) != 0);
+    CHECK(ate_project_list_dir(dir, "missing", 0, &dl, NULL, 0) != 0);
+    CHECK(dl.count == 0 && dl.names == NULL);
+
+    /* Incremental scan with a one-directory budget. */
+    AteProjectScan *sc = ate_project_scan_new(dir, 100);
+    CHECK(sc != NULL);
+    int guard = 0;
+    while (sc && !ate_project_scan_done(sc) && guard++ < 100)
+        ate_project_scan_step(sc, 1);
+    CHECK(sc && ate_project_scan_done(sc));
+    CHECK(sc && ate_project_scan_count(sc) == 4);
+    CHECK(sc && !ate_project_scan_truncated(sc));
+    const char *want_files[] = {"README.md", "main.c", "sub/a.c",
+                                "sub/deep/b.txt"};
+    for (size_t i = 0; i < 4; i++)
+        CHECK(sc && !strcmp(ate_project_scan_file(sc, i), want_files[i]));
+    CHECK(ate_project_scan_file(sc, 4) == NULL);
+    ate_project_scan_free(sc);
+
+    sc = ate_project_scan_new(dir, 2);
+    while (sc && !ate_project_scan_done(sc)) ate_project_scan_step(sc, 8);
+    CHECK(sc && ate_project_scan_count(sc) == 2 &&
+          ate_project_scan_truncated(sc));
+    ate_project_scan_free(sc);
+
+    sc = ate_project_scan_new("/nonexistent/atlas-edit-root", 10);
+    CHECK(sc != NULL);
+    while (sc && !ate_project_scan_done(sc)) ate_project_scan_step(sc, 8);
+    CHECK(sc && ate_project_scan_count(sc) == 0 && ate_project_scan_done(sc));
+    ate_project_scan_free(sc);
+    CHECK(ate_project_scan_new("relative", 10) == NULL);
+
+    /* Incremental literal project search, case-sensitive. */
+    AteProjectSearch *se = ate_project_search_new(dir, "MAGIC_NEEDLE", true);
+    CHECK(se != NULL);
+    guard = 0;
+    while (se && !ate_project_search_done(se) && guard++ < 500)
+        CHECK(ate_project_search_step(se, 1) || ate_project_search_done(se));
+    CHECK(se && ate_project_search_done(se));
+    CHECK(se && ate_project_search_count(se) == 3);
+    CHECK(se && ate_project_search_files_read(se) == 4);
+    const AteProjectHit *h0 = ate_project_search_hit(se, 0);
+    const AteProjectHit *h1 = ate_project_search_hit(se, 1);
+    const AteProjectHit *h2 = ate_project_search_hit(se, 2);
+    CHECK(h0 && !strcmp(h0->rel, "main.c") && h0->line == 2);
+    const char *src_line = "  const char *needle = \"MAGIC_NEEDLE\";";
+    size_t exp_col = (size_t)(strstr(src_line, "MAGIC_NEEDLE") - src_line) + 1;
+    CHECK(h0 && h0->col == exp_col);
+    CHECK(h0 && h0->preview && !strncmp(h0->preview, "const char", 10));
+    CHECK(h1 && !strcmp(h1->rel, "sub/a.c") && h1->line == 1 &&
+          h1->col == 4);
+    CHECK(h2 && !strcmp(h2->rel, "sub/a.c") && h2->line == 3 &&
+          h2->col == 1);
+    CHECK(ate_project_search_hit(se, 3) == NULL);
+    ate_project_search_free(se);
+
+    /* Case-insensitive search picks up the lowercase copy too. */
+    se = ate_project_search_new(dir, "magic_needle", false);
+    CHECK(se != NULL);
+    while (se && !ate_project_search_done(se)) ate_project_search_step(se, 2);
+    CHECK(se && ate_project_search_count(se) == 4);
+    bool saw_deep = false;
+    for (size_t i = 0; i < ate_project_search_count(se); i++) {
+        const AteProjectHit *h = ate_project_search_hit(se, i);
+        if (h && !strcmp(h->rel, "sub/deep/b.txt")) {
+            saw_deep = true;
+            CHECK(h->line == 1 && h->col == 6);
+            CHECK(h->preview && !strcmp(h->preview, "deep magic_needle"));
+        }
+    }
+    CHECK(saw_deep);
+    ate_project_search_free(se);
+
+    /* Per-file hit cap. */
+    WROOT("many.txt", "");
+    FILE *mf = fopen(p, "w");
+    if (mf) {
+        for (int i = 0; i < 20; i++) fputs("NEEDLE\n", mf);
+        fclose(mf);
+    }
+    se = ate_project_search_new(dir, "NEEDLE", true);
+    CHECK(se != NULL);
+    while (se && !ate_project_search_done(se)) ate_project_search_step(se, 8);
+    size_t many_hits = 0;
+    for (size_t i = 0; i < ate_project_search_count(se); i++) {
+        const AteProjectHit *h = ate_project_search_hit(se, i);
+        if (h && !strcmp(h->rel, "many.txt")) many_hits++;
+    }
+    CHECK(many_hits == 8);
+    CHECK(se && ate_project_search_count(se) == 11);
+    ate_project_search_free(se);
+
+    CHECK(ate_project_search_new(dir, "", true) == NULL);
+    CHECK(ate_project_search_new(dir, "a\nb", true) == NULL);
+    CHECK(ate_project_search_new("relative", "x", true) == NULL);
+    se = ate_project_search_new("/nonexistent/atlas-edit-root", "x", true);
+    CHECK(se != NULL);
+    while (se && !ate_project_search_done(se)) ate_project_search_step(se, 4);
+    CHECK(se && ate_project_search_count(se) == 0 &&
+          ate_project_search_done(se));
+    ate_project_search_free(se);
+
+    /* Clean up the fixture tree. */
+    const char *rel_files[] = {"main.c", "README.md", ".hidden.c", "sub/a.c",
+                               "sub/deep/b.txt", "build/gen.c",
+                               "node_modules/x.js", "main.o", "binary.bin",
+                               "many.txt"};
+    for (size_t i = 0; i < sizeof rel_files / sizeof rel_files[0]; i++) {
+        snprintf(p, sizeof p, "%s/%s", dir, rel_files[i]);
+        unlink(p);
+    }
+    snprintf(p, sizeof p, "%s/linkfile", dir);
+    unlink(p);
+    snprintf(p, sizeof p, "%s/linkdir", dir);
+    unlink(p);
+    snprintf(p, sizeof p, "%s/sub/deep", dir);
+    rmdir(p);
+    snprintf(p, sizeof p, "%s/sub", dir);
+    rmdir(p);
+    snprintf(p, sizeof p, "%s/build", dir);
+    rmdir(p);
+    snprintf(p, sizeof p, "%s/node_modules", dir);
+    rmdir(p);
+    rmdir(dir);
+#undef WROOT
+}
+
 static void test_session(void) {
     char tmpl[] = "/tmp/atlas-edit-session-XXXXXX";
     char *dir = mkdtemp(tmpl);
     CHECK(dir != NULL);
     if (!dir) return;
-    char root[512], path[600], json[2048];
+    char root[512], path[600], json[4096];
     snprintf(root, sizeof root, "%s/state", dir);
 
     AteSession s, got;
     memset(&s, 0, sizeof s);
     CHECK(!ate_session_load_root(&got, root));
-    CHECK(got.path[0] == '\0' && got.line == 0 && got.col == 0);
-    CHECK(!ate_session_save_root(&s, root, NULL, 0)); /* empty path */
+    CHECK(got.tab_count == 0 && got.active == 0 && got.project[0] == '\0' &&
+          !got.sidebar);
+    CHECK(!ate_session_save_root(&s, root, NULL, 0)); /* empty session */
 
-    snprintf(s.path, sizeof s.path, "/tmp/project/main.c");
-    s.line = 12;
-    s.col = 5;
+    /* Version 2 round trip: multiple tabs, active index, project/sidebar. */
+    snprintf(s.tabs[0].path, sizeof s.tabs[0].path, "/tmp/project/main.c");
+    s.tabs[0].line = 12;
+    s.tabs[0].col = 5;
+    snprintf(s.tabs[1].path, sizeof s.tabs[1].path, "/tmp/project/util.c");
+    s.tabs[1].line = 3;
+    s.tabs[1].col = 1;
+    s.tab_count = 2;
+    s.active = 1;
+    snprintf(s.project, sizeof s.project, "/tmp/project");
+    s.sidebar = true;
     char err[128] = "";
-    /* Nested state root is created on demand. */
     snprintf(root, sizeof root, "%s/nested/state", dir);
     CHECK(ate_session_save_root(&s, root, err, sizeof err));
+    memset(&got, 0x5a, sizeof got);
     CHECK(ate_session_load_root(&got, root));
-    CHECK(!strcmp(got.path, s.path) && got.line == 12 && got.col == 5);
+    CHECK(got.tab_count == 2 && got.active == 1 && got.sidebar);
+    CHECK(!strcmp(got.tabs[0].path, "/tmp/project/main.c") &&
+          got.tabs[0].line == 12 && got.tabs[0].col == 5);
+    CHECK(!strcmp(got.tabs[1].path, "/tmp/project/util.c") &&
+          got.tabs[1].line == 3 && got.tabs[1].col == 1);
+    CHECK(!strcmp(got.project, "/tmp/project"));
     snprintf(path, sizeof path, "%s/atlas-edit/session.json", root);
     char *raw = NULL;
     size_t rawlen = 0;
-    CHECK(ate_file_read_bounded(path, 4096, &raw, &rawlen, NULL, 0) == 0);
-    CHECK(raw && strstr(raw, "\"version\":1"));
+    CHECK(ate_file_read_bounded(path, 8192, &raw, &rawlen, NULL, 0) == 0);
+    CHECK(raw && strstr(raw, "\"version\":2"));
     CHECK(raw && strstr(raw, "\"path\":\"/tmp/project/main.c\""));
+    CHECK(raw && strstr(raw, "\"active\":1"));
+    CHECK(raw && strstr(raw, "\"project\":\"/tmp/project\""));
+    CHECK(raw && strstr(raw, "\"sidebar\":true"));
     free(raw);
 
-    /* Invalid arguments are rejected without writing. */
+    /* Project-only session (no named tabs) saves with active 0. */
+    AteSession proj;
+    memset(&proj, 0, sizeof proj);
+    snprintf(proj.project, sizeof proj.project, "/tmp/project");
+    CHECK(ate_session_save_root(&proj, root, NULL, 0));
+    CHECK(ate_session_load_root(&got, root));
+    CHECK(got.tab_count == 0 && got.active == 0 && !got.sidebar);
+    CHECK(!strcmp(got.project, "/tmp/project"));
+
+    /* Version 1 single-file sessions are still readable. */
+    write_text_file(path,
+                    "{\"version\":1,\"path\":\"/tmp/old.c\",\"line\":4,"
+                    "\"col\":2}");
+    CHECK(ate_session_load_root(&got, root));
+    CHECK(got.tab_count == 1 && got.active == 0 && !got.sidebar);
+    CHECK(!strcmp(got.tabs[0].path, "/tmp/old.c") && got.tabs[0].line == 4 &&
+          got.tabs[0].col == 2 && got.project[0] == '\0');
+
+    /* Invalid save arguments are rejected without writing. */
     AteSession bad = s;
-    snprintf(bad.path, sizeof bad.path, "relative/path.c");
+    bad.active = 2;
     CHECK(!ate_session_save_root(&bad, root, NULL, 0));
     bad = s;
-    bad.line = 0;
+    snprintf(bad.tabs[0].path, sizeof bad.tabs[0].path, "relative/path.c");
     CHECK(!ate_session_save_root(&bad, root, NULL, 0));
     bad = s;
-    snprintf(bad.path, sizeof bad.path, "/tmp/\001" "bad");
+    bad.tabs[1].line = 0;
+    CHECK(!ate_session_save_root(&bad, root, NULL, 0));
+    bad = s;
+    snprintf(bad.tabs[0].path, sizeof bad.tabs[0].path, "/tmp/\001" "bad");
+    CHECK(!ate_session_save_root(&bad, root, NULL, 0));
+    bad = s;
+    snprintf(bad.project, sizeof bad.project, "relative/project");
+    CHECK(!ate_session_save_root(&bad, root, NULL, 0));
+    bad = s;
+    bad.tab_count = ATE_SESSION_MAX_TABS + 1;
     CHECK(!ate_session_save_root(&bad, root, NULL, 0));
 
     /* Malformed, non-absolute, truncated and out-of-range session files fail
      * closed and zero the output. */
     const char *bad_docs[] = {
         "not json",
-        "{\"version\":2,\"path\":\"/tmp/x\",\"line\":1,\"col\":1}",
+        "{\"version\":3,\"tabs\":[],\"active\":0}",
+        "{\"version\":2,\"active\":0}",
+        "{\"version\":2,\"tabs\":{},\"active\":0}",
+        "{\"version\":2,\"tabs\":[{\"path\":\"rel/x\",\"line\":1,\"col\":1}],"
+        "\"active\":0}",
+        "{\"version\":2,\"tabs\":[{\"path\":\"/tmp/x\",\"line\":0,"
+        "\"col\":1}],\"active\":0}",
+        "{\"version\":2,\"tabs\":[{\"path\":\"/tmp/x\",\"line\":1}],"
+        "\"active\":0}",
+        "{\"version\":2,\"tabs\":[{\"path\":\"/tmp/x\",\"line\":1,"
+        "\"col\":1}],\"active\":1}",
+        "{\"version\":2,\"tabs\":[{\"path\":\"/tmp/x\",\"line\":1,"
+        "\"col\":1}],\"active\":-1}",
+        "{\"version\":2,\"tabs\":[],\"active\":0,\"project\":\"rel\"}",
+        "{\"version\":2,\"tabs\":[],\"active\":0,\"sidebar\":\"yes\"}",
+        "{\"version\":2,\"tabs\":[],\"active\":0} trailing",
         "{\"version\":1,\"path\":\"relative/x\",\"line\":1,\"col\":1}",
         "{\"version\":1,\"path\":\"/tmp/x\\u0001\",\"line\":1,\"col\":1}",
         "{\"version\":1,\"path\":\"/tmp/x\",\"line\":0,\"col\":1}",
@@ -619,25 +867,55 @@ static void test_session(void) {
         write_text_file(path, bad_docs[i]);
         memset(&got, 0x5a, sizeof got);
         CHECK(!ate_session_load_root(&got, root));
-        CHECK(got.path[0] == '\0' && got.line == 0 && got.col == 0);
+        CHECK(got.tab_count == 0 && got.active == 0 &&
+              got.project[0] == '\0' && !got.sidebar);
     }
+
+    /* Too many tabs in a v2 file fail closed. */
+    {
+        size_t n = 0;
+        n += (size_t)snprintf(json + n, sizeof json - n,
+                              "{\"version\":2,\"tabs\":[");
+        for (int i = 0; i < ATE_SESSION_MAX_TABS + 1; i++) {
+            if (i) json[n++] = ',';
+            n += (size_t)snprintf(json + n, sizeof json - n,
+                                  "{\"path\":\"/tmp/f%d\",\"line\":1,"
+                                  "\"col\":1}",
+                                  i);
+        }
+        snprintf(json + n, sizeof json - n, "],\"active\":0}");
+        write_text_file(path, json);
+        CHECK(!ate_session_load_root(&got, root));
+    }
+
     /* An oversized path field (no truncation accepted). */
-    size_t p = 0;
-    p += (size_t)snprintf(json + p, sizeof json - p,
-                          "{\"version\":1,\"path\":\"/");
-    for (int i = 0; i < 1100; i++) json[p++] = 'a';
-    snprintf(json + p, sizeof json - p, "\",\"line\":1,\"col\":1}");
-    write_text_file(path, json);
-    CHECK(!ate_session_load_root(&got, root));
+    {
+        size_t n = 0;
+        n += (size_t)snprintf(json + n, sizeof json - n,
+                              "{\"version\":1,\"path\":\"/");
+        for (int i = 0; i < 1100; i++) json[n++] = 'a';
+        snprintf(json + n, sizeof json - n, "\",\"line\":1,\"col\":1}");
+        write_text_file(path, json);
+        CHECK(!ate_session_load_root(&got, root));
+    }
 
     /* Oversized file and NUL bytes fail closed. */
-    memset(json, ' ', sizeof json - 1);
-    json[sizeof json - 1] = '\0';
-    write_text_file(path, json);
-    CHECK(!ate_session_load_root(&got, root));
+    {
+        size_t big = 70 * 1024;
+        char *huge = malloc(big + 1);
+        CHECK(huge != NULL);
+        if (huge) {
+            memset(huge, ' ', big);
+            huge[big] = '\0';
+            write_text_file(path, huge);
+            CHECK(!ate_session_load_root(&got, root));
+            free(huge);
+        }
+    }
     FILE *nf = fopen(path, "wb");
     if (nf) {
-        const char nuldoc[] = "{\"version\":1,\"path\":\"/tmp/x\",\"line\":1,\"col\":1}\0";
+        const char nuldoc[] = "{\"version\":1,\"path\":\"/tmp/x\",\"line\":1,"
+                              "\"col\":1}\0";
         fwrite(nuldoc, 1, sizeof nuldoc, nf);
         fclose(nf);
     }
@@ -669,6 +947,7 @@ int main(void) {
     test_search();
     test_mesh();
     test_json();
+    test_project();
     test_session();
     printf("atlas-edit core tests: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

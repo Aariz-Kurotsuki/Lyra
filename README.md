@@ -2,7 +2,9 @@
 
 A small, fast text editor for the ATLAS desktop, written from scratch in C99.
 
-![ATLAS Edit showing a C file, find and replace, and live constellation nodes in the status bar](docs/atlas-edit.png)
+![ATLAS Edit showing tabs, the project sidebar and project search results](docs/atlas-edit.png)
+
+![ATLAS Edit quick open overlay filtering project files](docs/atlas-edit-quick-open.png)
 
 ATLAS Edit does not wrap GtkSourceView or any other editor widget. The text
 buffer, undo system, syntax highlighter, file I/O and Cairo/Pango renderer are
@@ -12,21 +14,34 @@ as dependencies.
 ## What makes it different
 
 - **Own renderer and buffer** — instant startup, no heavy editor framework.
+- **Tabs** — up to 32 open files with per-tab unsaved markers, close buttons,
+  `Ctrl+Tab` switching, `Alt+1..9` selection and a reusable blank tab.
+- **Project sidebar** — lazy one-level folder listing with real file-type
+  icons, ignored build folders (`node_modules`, `build`, `dist`, `.git`, …),
+  reveal-active-file and Open Folder. Never follows symlinks.
+- **Quick open** — `Ctrl+P` filters the project by filename/path with scored
+  results and full keyboard control; scanning advances a few directories per
+  idle tick and never blocks the window.
+- **Project search** — `Ctrl+Shift+F` runs a debounced, cancellable literal
+  search across the project (optional match case) with line/column hits and
+  trimmed previews; clicking or pressing Enter jumps to the exact position.
 - **Constellation-aware** — publishes what you are editing to the ATLAS
   statusline and hands a project folder to ATLAS Terminal in one click.
-- **Safe by default** — validated UTF-8 input, guarded reads, and atomic saves
-  that preserve file mode and follow symlinks.
+- **Safe by default** — validated UTF-8 input, guarded reads, bounded scans
+  and searches, guarded file reads, and atomic saves that preserve file mode
+  and follow symlinks.
 - **Typing-friendly undo** — a typed word is one undo step, not one per letter.
 - **Find & Replace** — literal in-file find with live match count, and a
   replace-all that undoes in one step.
 - **Constellation mesh readout** — a passive status-bar view of live sibling
   nodes (ATLAS Terminal, ATEX, AT-Find, ATLAS Disk, ATLAS Monitor) with no
   polling.
-- **External change handling** — an event-driven file watch (no polling):
-  unchanged buffers reload automatically, while unsaved edits get a
+- **External change handling** — an event-driven file watch per tab (no
+  polling): unchanged buffers reload automatically, while unsaved edits get a
   Reload/Dismiss banner instead of a silent overwrite.
-- **Session restore** — reopening with no arguments remembers the last file
-  and cursor position, skipped safely when missing or malformed.
+- **Session restore** — reopening with no arguments remembers open tabs and
+  their cursor positions, the active tab, the project folder and sidebar
+  state; old single-file sessions still load. Missing files are skipped safely.
 - **Five built-in themes** — Blue Rose (default), Rose, Midnight, Nord and Paper.
 
 ## Build and install
@@ -46,16 +61,21 @@ The binary installs to `/usr/local/bin/atlas-edit`. Remove it with
 ## Use it
 
 ```sh
-atlas-edit                 # restore the last file/cursor, or an empty buffer
-atlas-edit --no-restore    # start with an empty buffer
-atlas-edit file.c          # open a file (or create it on first save)
-atlas-edit --theme nord file.md
-atlas-edit --line 42 src/main.c
-atlas-edit --mesh            # print live sibling ATLAS nodes
+atlas-edit                       # restore the last session, or an empty tab
+atlas-edit --no-restore          # start with a blank tab
+atlas-edit file.c                # open a file (or create it on first save)
+atlas-edit a.c b.h               # open several files in tabs
+atlas-edit --project ~/src/app   # open a project folder in the sidebar
+atlas-edit --theme nord --line 42 src/main.c
+atlas-edit --mesh                # print live sibling ATLAS nodes
 ```
 
-Missing files open as a new buffer with that path, so the first save writes
-there. You can also drag a file onto the window.
+Additional files open as new tabs (the active tab is reused when it is still a
+pristine empty untitled tab); files already open are focused instead of
+duplicated. Opening files without `--project` sets the project to the first
+file's folder. `--project DIR` shows the sidebar; `Ctrl+B` toggles it. Missing
+files open as a new buffer with that path, so the first save writes there. You
+can also drag files onto the window.
 
 If an open file changes on disk, ATLAS Edit reloads it automatically when the
 buffer has no unsaved edits. If you have unsaved edits, a banner asks before
@@ -64,22 +84,32 @@ your buffer. Atomic saves made by ATLAS Edit itself do not trigger the banner.
 A deleted file shows a notice and keeps your buffer; saving recreates it.
 Reloading replaces the buffer and resets its undo history.
 
-With no file argument, ATLAS Edit restores the last session when the saved
-file still exists as a regular file: the absolute path and cursor line/column
-are stored in `$XDG_STATE_HOME/atlas-edit/session.json` (else
+With no file argument, ATLAS Edit restores the saved session (up to 32 tabs
+with cursor line/column, the active tab, the project folder and whether the
+sidebar was visible) from `$XDG_STATE_HOME/atlas-edit/session.json` (else
 `~/.local/state/atlas-edit/session.json`, or under `$ATLAS_STATE_DIR`).
-Missing, oversized or malformed session files are ignored. Only the path and
-cursor are stored — never file contents or unsaved edits. `--no-restore` or
-`restore_session=false` in the config skips restore and session writes, and
-creating a new blank document clears the saved session.
+Only named files are stored — never untitled buffers, file contents or unsaved
+edits; untitled tabs are skipped. Saved files that no longer exist or fail to
+open are skipped, and the nearest remaining tab becomes active. Version 1
+single-file sessions are still read. Missing, oversized or malformed session
+files are ignored. `--no-restore` or `restore_session=false` in the config
+skips restore and session writes. When there are no named tabs and no project,
+the session file is removed. A session with a project but no tabs still
+restores the project and sidebar.
 
 ### Keys
 
 | Action | Keys |
 | --- | --- |
-| New / Open / Save / Save As | `Ctrl+N` / `Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S` |
+| New tab / Open / Save / Save As | `Ctrl+T` or `Ctrl+N` / `Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S` |
+| Close tab | `Ctrl+W` (last tab resets to a fresh untitled tab) |
+| Next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` (also `Ctrl+Page_Down` / `Ctrl+Page_Up`) |
+| Select tab 1–9 | `Alt+1` … `Alt+9` |
+| Quick open | `Ctrl+P`, type to filter, `Up`/`Down` choose, `Enter` opens, `Esc` closes |
+| Search in project | `Ctrl+Shift+F`, `Enter` opens the top hit, `Esc` closes |
+| Toggle sidebar | `Ctrl+B` |
 | Find in file | `Ctrl+F`, `Enter` next, `Shift+Enter` previous, `Esc` closes |
-| Find & Replace | `Ctrl+H` focuses Replace, then `Enter` or **Replace All** (one undo step) |
+| Find & Replace | `Ctrl+H` focuses Find, `Down` moves to Replace, then `Enter` or **Replace All** (one undo step) |
 | Go to line | `Ctrl+G` |
 | Undo / Redo | `Ctrl+Z` / `Ctrl+Y` or `Ctrl+Shift+Z` |
 | Copy / Cut / Paste | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` (middle-click pastes too) |
@@ -89,18 +119,30 @@ creating a new blank document clears the saved session.
 | Indent / outdent | `Tab` / `Shift+Tab` |
 | Word / document movement | `Ctrl+Left` / `Ctrl+Right`, `Ctrl+Up` / `Ctrl+Down` |
 | Cancel selection | `Esc` |
-| Close | `Ctrl+Q` |
+| Quit | `Ctrl+Q` |
 
 Mouse: click to place the caret, drag to select, double-click a word,
 triple-click a line. The mouse wheel scrolls; hold `Shift` or use horizontal
-scroll to pan sideways. Unsaved changes are confirmed before closing, opening
-another file or quitting.
+scroll to pan sideways. Tabs switch on click and close with their ✕ button; the
+single close button also discards the last tab's document (asking first if it
+has unsaved changes). Unsaved changes are confirmed per tab before closing it
+or quitting.
 
-The header menu has theme selection, Save As, Find, Replace, Go to Line, Toggle
-Comment, Duplicate Line, **Open Terminal Here** (starts `atlas-terminal` in the
-file's folder when it is installed) and About. The find bar shows a live match
-count; **Replace All** replaces every literal match as one undoable edit and
-never merges with your next typing run.
+The sidebar lists the project folder as a lazy tree: expand folders on demand
+(symlinks and build folders are skipped), double-click a file to open it, use
+the folder button to choose a different project and the arrow button to reveal
+the active file in the tree. Quick open and project search work on the same
+bounded project scan (up to 4,000 files, 500 search hits, files over 256 KiB and
+binary-looking files skipped) one small step at a time, so the window stays
+responsive.
+
+The header buttons are Sidebar, New, Open, Save and Quick Open; the menu has
+theme selection, New Tab, Open Folder…, Quick Open, Search in Project, Toggle
+Sidebar, Close Tab, Save As, Find, Replace, Go to Line, Toggle Comment,
+Duplicate Line, **Open Terminal Here** (starts `atlas-terminal` in the file's
+folder when it is installed) and About. The find bar shows a live match count;
+**Replace All** replaces every literal match as one undoable edit and never
+merges with your next typing run.
 
 ## Configuration (optional)
 
@@ -120,7 +162,7 @@ restore_session=true
 
 `theme` accepts `blue-rose`, `rose`, `midnight`, `nord` or `paper`. Setting
 `ATLAS_EDIT_THEME` or passing `--theme NAME` overrides the config file.
-`restore_session=false` disables remembering the last file and cursor.
+`restore_session=false` disables remembering tabs, project and sidebar state.
 
 ## Integration
 
@@ -134,7 +176,7 @@ edits, cursor moves or theme changes and removed on exit.
 {
   "node": "atlas-edit",
   "contract": 1,
-  "version": "0.4.0",
+  "version": "0.5.0",
   "present": true,
   "pid": 12345,
   "updated": 1798149562,
@@ -172,26 +214,30 @@ atlas-edit --status --json
 ```
 
 This prints the current status file, or
-`{"node":"atlas-edit","contract":1,"version":"0.4.0","present":false}` when
+`{"node":"atlas-edit","contract":1,"version":"0.5.0","present":false}` when
 ATLAS Edit is not running. Treat the file as absent if the process is gone or
 the JSON is invalid.
 
-## Limitations in 0.4.0
+## Limitations in 0.5.0
 
-Still a single-document editor: no tabs or split views yet. Session restore
-remembers one file path and cursor position, not unsaved edits, undo history
-or window layout. Files must be valid UTF-8 (NUL bytes and binary files are
-rejected). Find and Replace is literal only (no regular expressions or
-per-match replace prompts). Long lines scroll horizontally rather than
-wrapping. Reloading an externally modified file discards unsaved edits and
-resets undo history.
+No split views or tab drag-reordering yet. Session restore remembers named file
+paths, cursor positions, the active tab, project folder and sidebar state, but
+not untitled buffers, unsaved edits, undo history or window size. Files must
+be valid UTF-8 (NUL bytes and binary files are rejected). Project search is
+literal only (no regular expressions or whole-word toggle) and Quick Open scans
+at most 4,000 non-ignored files; the project tree lists one folder level at a
+time with no rename/delete/move actions. Find and Replace is literal only (no
+regular expressions or per-match replace prompts). Long lines scroll
+horizontally rather than wrapping. Reloading an externally modified file
+discards unsaved edits and resets undo history.
 
 ## Development
 
 `make test` builds and runs the core self-tests (buffer, undo/redo, UTF-8,
 atomic and bounded file I/O, highlighter, literal search/replace-all, JSON
-helpers, session restore validation, constellation mesh parsing and status
-output) without a display or GTK.
+helpers, project listing/scan/search caps and skipping rules, session v1/v2
+validation, constellation mesh parsing and status output) without a display or
+GTK.
 Source layout and design notes are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Licence

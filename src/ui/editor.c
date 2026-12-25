@@ -1248,6 +1248,7 @@ static gboolean handle_key(AteEditor *ed, GdkEventKey *ev) {
         return TRUE;
     case GDK_KEY_Tab:
     case GDK_KEY_ISO_Left_Tab:
+        if (ctrl || alt) return FALSE;
         cursor_reset_blink(ed);
         if (shift || ev->keyval == GDK_KEY_ISO_Left_Tab) {
             indent_lines(ed, true);
@@ -1370,6 +1371,7 @@ static gboolean handle_key(AteEditor *ed, GdkEventKey *ev) {
         return TRUE;
     case GDK_KEY_Page_Up:
     case GDK_KEY_Page_Down: {
+        if (ctrl) return FALSE;
         cursor_reset_blink(ed);
         int h = gtk_widget_get_allocated_height(ed->area);
         long rows = h > 1 ? (long)((double)h / ed->line_h) - 1 : 10;

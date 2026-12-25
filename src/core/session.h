@@ -4,14 +4,25 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-/* Small last-session record: the open file path and cursor position. Stored
- * as JSON under the XDG state directory (or ATLAS_STATE_DIR override). It
- * never stores file contents or unsaved edits. */
+/* Last-session record: open file tabs with cursor positions, the active tab
+ * and the project folder/sidebar state. Stored as JSON under the XDG state
+ * directory (or ATLAS_STATE_DIR override). It never stores file contents or
+ * unsaved edits. Version 1 single-file sessions are still readable. */
+
+#define ATE_SESSION_MAX_TABS 32
 
 typedef struct {
     char path[1024];
     size_t line; /* 1-based line */
     size_t col;  /* 1-based byte column */
+} AteSessionTab;
+
+typedef struct {
+    AteSessionTab tabs[ATE_SESSION_MAX_TABS];
+    size_t tab_count;
+    size_t active;     /* 0-based; 0 when there are no tabs */
+    char project[1024]; /* absolute folder path, or "" */
+    bool sidebar;
 } AteSession;
 
 /* Reads/writes <state_root>/atlas-edit/session.json. Missing, malformed or

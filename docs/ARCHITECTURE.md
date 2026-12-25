@@ -44,13 +44,34 @@ ATLAS Edit is split into a display-free core (`src/core`) and a GTK3/Cairo UI
   matching `node` and `present:true`, and treat dead pids as absent. Produces
   a compact status-bar summary, multiline tooltip details, structured JSON
   and the `--mesh` CLI output. Nothing is polled or spawned.
-- **`session.c` / `session.h`** — reads and writes the last-session JSON
-  (`version`, absolute `path`, 1-based `line` and byte `col`) under
+- **`project.c` / `project.h`** — display-free helpers for the sidebar, quick
+  open and project search, all bounded and incremental. `ate_project_list_dir`
+  lists one directory level (hidden entries skipped, folders first,
+  case-insensitive name order, entries with common binary extensions filtered,
+  symlinks reported as files and never followed, hard entry cap).
+  `AteProjectScan` is a breadth-first project walker driven one step at a time:
+  it keeps a directory queue, skips hidden and ignored folders
+  (`node_modules`, `build`, `dist`, `target`, `__pycache__`, `CMakeFiles`,
+  `out`, `vendor`, `.git`), stores relative paths, and sorts the collected
+  files when the budget (default 256 directories, `ATE_PROJECT_MAX_FILES` =
+  4,000 files) is reached or the walk completes. `AteProjectSearch` reuses the
+  scan and advances a few files per step: literal match (case-sensitive
+  toggle), at most 8 hits per line/file (up to `ATE_PROJECT_MAX_HITS` = 500),
+  files over 256 KiB skipped, NUL bytes or invalid UTF-8 / control-heavy files
+  treated as binary, one hit per matching line with a 1-based byte column and a
+  160-byte UTF-8-safe trimmed preview. Both structures are cancellable and hold
+  no GTK state.
+- **`session.c` / `session.h`** — reads and writes the session JSON under
   `<state>/atlas-edit/session.json` (state root = `$ATLAS_STATE_DIR`, else
-  `$XDG_STATE_HOME`, else `~/.local/state`). Loads are bounded to 16 KiB,
-  require version 1, an absolute UTF-8 path without control bytes, and
-  in-range positions; anything else fails closed and zeros the result. Saves
-  validate first and use the atomic writer.
+  `$XDG_STATE_HOME`, else `~/.local/state`). Version 2 stores up to 32 tabs
+  (absolute UTF-8 path without control bytes, 1-based `line` and byte `col`),
+  the active tab index, an optional absolute project folder and a sidebar
+  boolean. Loads are bounded to 64 KiB, validate every field (absolute paths,
+  no controls, bounded positions, `active < tab_count`, empty or absolute
+  project) and still accept version 1 (`path`/`line`/`col`) as a single tab;
+  anything else fails closed and zeros the result. Zero tabs are allowed when
+  a project is present; saves reject an empty session with no project and use
+  the atomic writer.
 - **`status.c` / `status.h`** — builds the contract-v1 JSON in memory with the
   shared JSON writer and writes it with the atomic file writer to
   `<cache>/atlas-edit/status.json`. `--status --json` prints the file, or a
@@ -60,8 +81,9 @@ ATLAS Edit is split into a display-free core (`src/core`) and a GTK3/Cairo UI
 
 - **`theme.c` / `theme.h`** — five palettes (window, header, gutter, status
   bar, selection, cursor and nine token colours) plus the token enum's colour
-  slots. Theme changes regenerate the small GTK CSS provider used by the
-  window.
+  slots. Theme changes regenerate the GTK CSS provider used by the window and
+  editor; CSS also themes the tab strip, sidebar, search panel, quick-open
+  overlay, find bar, tooltips and in-app dialogs.
 - **`editor.c` / `editor.h`** — the editing widget. It is a `GtkDrawingArea`
   plus a thin vertical scrollbar. `on_draw` paints the background, current
   line, gutter, selection rectangles, token-coloured lines through a single
@@ -79,23 +101,52 @@ ATLAS Edit is split into a display-free core (`src/core`) and a GTK3/Cairo UI
   stale. Reload keeps the cursor line/column where possible while
   `ate_editor_matches_data` compares disk bytes against buffer lines
   (accepting LF or CRLF separators).
-- **`main.c`** — CLI parsing (`--status`, `--mesh`, `--json`, `--no-restore`),
-  optional config, header bar, header menu, two-row find/replace bar with
-  live match count, status bar with optional constellation readout, dialogs
-  (Open, Save As, Go to Line, About, error and discard confirmation),
-  drag-and-drop of `text/uri-list`, and the debounced status writer. On a
-  no-argument start it restores a saved session only if the path is still a
-  regular file and opening succeeds; failures fall back to a blank document.
-  The same debounced timer writes the session (absolute path plus cursor) and
-  `destroy` syncs it once more, while a blank buffer removes it. The mesh
-  readout is refreshed at startup and on window focus-in, never on a timer. A
-  `GFileMonitor` watches the open file's path; events are debounced 220 ms and
-  reconciled against a stored mtime-nanosecond/size stamp so ATLAS Edit's own
-  atomic saves are ignored. Clean buffers reload automatically, modified
-  buffers get a top banner with Reload (confirm first) and Dismiss, and a
-  removed file shows a notice until saved. The status timer is replaced on
-  each change; on shutdown pending timers and the monitor are released and
-  the status file is deleted in `destroy`.
+- **`project_ui.c` / `project_ui.h`** — project-facing widgets on top of
+  `project.c`, wired to `main.c` through open/change/active-path/focus
+  callbacks. The sidebar is a `GtkTreeView` over a lazy `GtkTreeStore`
+  (icon, name, relative path, is-dir, loaded, dummy-placeholder columns) with
+  one-level loading on row-expanded, double-click activation, an Open Folder
+  chooser, reveal-active-file (expands ancestors and selects the row), and a
+  placeholder when no project is set. Quick open is an overlay panel with a
+  scrim, search entry and `GtkListBox`: results are scored (basename prefix >
+  basename contains > path contains > subsequence), refreshed on an 80 ms
+  throttle from an idle scan in 400-directory steps, and navigated with
+  Up/Down/Enter/Esc. Project search has an entry, case toggle, 180 ms debounce
+  and an idle search advancing 4 files per step; results show `basename:line`
+  plus preview and activate an open at the hit's line and byte column. All
+  scans/searches carry a generation counter; closing or changing the query
+  cancels the previous one, and `ate_project_ui_free` stops timers before the
+  widgets are destroyed. Revealers for the sidebar (242 px, slide right) and
+  search panel (344 px, slide left) are plain children of the main box.
+- **`main.c`** — CLI parsing (`--status`, `--mesh`, `--json`, `--no-restore`,
+  `--project DIR`, `--theme`, `--line`, multiple files, `--`), optional config,
+  header bar with sidebar/new/open/save/quick-open buttons and menu, scrollable
+  tab strip, stack of per-tab pages (change banner + editor), two-row
+  find/replace bar with live match count, status bar with optional
+  constellation readout, dialogs (Open, Save As, Go to Line, About, error and
+  per-tab discard confirmation), drag-and-drop of `text/uri-list`, and the
+  debounced status writer. A fixed array of up to 32 `Tab` records holds each
+  editor, its widgets, watch state and change bar; the active tab is always
+  valid (closing the last tab resets it to an empty untitled document). Opening
+  an already-open canonical path focuses its tab; a pristine untitled active
+  tab is reused for new/open operations. Editor change callbacks carry the
+  `Tab*` and are suppressed while themes are applied across tabs. On a
+  no-argument start the window restores the saved session: only tabs whose
+  paths still exist as regular files are reopened, missing ones are skipped,
+  the nearest remaining tab becomes active, and saved project/sidebar state is
+  applied (a `--project` argument overrides it). The debounced timer writes the
+  session (named tabs in order with cursors, active named-tab index, project,
+  sidebar) and `destroy` syncs it once more; a session with no named tabs and
+  no project is removed. On exit the window disarms every monitor and timer,
+  frees the project UI, removes the status file and frees each tab's editor
+  before quitting. The mesh readout is refreshed at startup and on window
+  focus-in, never on a timer. Each tab has its own `GFileMonitor` on the open
+  path; events are debounced 220 ms per tab and reconciled against a stored
+  mtime-nanosecond/size stamp so ATLAS Edit's own atomic saves are ignored.
+  Clean buffers reload automatically, modified buffers get a tab-local banner
+  with Reload (confirm first) and Dismiss, and a removed file shows a notice
+  until saved. Ctrl+Q, window close and closing a modified tab confirm each
+  modified buffer in turn (Save/Discard/Cancel).
 
 ## Safety choices
 
@@ -110,9 +161,14 @@ ATLAS Edit is split into a display-free core (`src/core`) and a GTK3/Cairo UI
 - Sibling status files are treated as untrusted input: bounded reads, no NUL
   bytes, bounded JSON nesting, live-pid checks and fallback to absent.
 - Session files are untrusted too: bounded reads, exact version/path fields,
-  absolute path required, no control characters, bounded positions, and
-  fallback to a blank document on any failure. No file contents or unsaved
-  edits are ever written to the session file.
+  absolute path required, no control characters, bounded positions and
+  per-field validation, and fallback to a blank document on any failure. No
+  file contents, untitled buffers or unsaved edits are written to the session
+  file.
+- Project listing, scanning and searching are read-only, bounded (directory
+  entry caps, ignored/hidden directories, 4,000-file cap, 500-hit cap, 256 KiB
+  file cap), incremental, cancelable, and never follow symlinks. Binary or
+  non-UTF-8 files are skipped rather than decoded.
 - External file changes are only applied automatically when the buffer is
   unmodified. Modified buffers require explicit confirmation before reload,
   invalid UTF-8 on disk is skipped with a banner, and own atomic saves are
@@ -127,5 +183,8 @@ coalescing, undo/redo, UTF-8 validation and stepping, atomic save with CRLF,
 mode preservation, symlink handling, highlighter spans and multi-line state,
 literal search/count and single-step replace-all (including non-merging
 undo), JSON field extraction and malformed-input cases, bounded file reads,
-session save/load validation and rejection paths, constellation mesh parsing
-with malformed/dead-pid/present:false cases, and the status writer/reader.
+project directory listing (sorting, hidden/binary/ignored skipping, symlink
+handling), incremental scan caps and project-search hits/columns/previews,
+session v1/v2 save/load validation and rejection paths, constellation mesh
+parsing with malformed/dead-pid/present:false cases, and the status
+writer/reader. `make test` runs 344 checks without a display.

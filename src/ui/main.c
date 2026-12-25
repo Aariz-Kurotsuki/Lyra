@@ -9,11 +9,14 @@
 #include "core/session.h"
 #include "core/status.h"
 #include "ui/editor.h"
+#include "ui/project_ui.h"
 #include "ui/theme.h"
 
 #ifndef ATE_VERSION
-#define ATE_VERSION "0.4.0"
+#define ATE_VERSION "0.5.0"
 #endif
+
+#define ATE_MAX_TABS ATE_SESSION_MAX_TABS
 
 typedef struct {
     char theme[32];
@@ -25,9 +28,33 @@ typedef struct {
     bool restore_session;
 } Config;
 
-typedef struct {
-    GtkWidget *window;
+typedef struct App App;
+typedef struct Tab {
+    App *app;
+    GtkWidget *page;
     GtkWidget *editor_widget;
+    AteEditor *ed;
+    GtkWidget *change_revealer;
+    GtkWidget *change_label;
+    GtkWidget *change_reload_btn;
+    GtkWidget *change_dismiss_btn;
+    GFileMonitor *monitor;
+    guint change_timer;
+    gint64 disk_mtime_sec;
+    gint64 disk_mtime_nsec;
+    goffset disk_size;
+    bool disk_exists;
+    GtkWidget *tab_holder;
+    GtkWidget *tab_btn;
+    GtkWidget *tab_close;
+} Tab;
+
+struct App {
+    GtkWidget *window;
+    Tab *tabs[ATE_MAX_TABS];
+    size_t tab_count;
+    size_t active;
+    Tab *tab;
     AteEditor *ed;
     const AteTheme *theme;
     Config cfg;
@@ -39,16 +66,13 @@ typedef struct {
     GtkWidget *status_pos;
     GtkWidget *status_dirty;
     GtkWidget *status_mesh;
-    GtkWidget *change_revealer;
-    GtkWidget *change_label;
-    GtkWidget *change_reload_btn;
-    GtkWidget *change_dismiss_btn;
-    GFileMonitor *monitor;
-    guint change_timer;
-    gint64 disk_mtime_sec;
-    gint64 disk_mtime_nsec;
-    goffset disk_size;
-    bool disk_exists;
+    GtkWidget *tabbar_scroll;
+    GtkWidget *tabbox;
+    GtkWidget *stack;
+    AteProjectUi *pui;
+    GtkWidget *sidebar_rev;
+    GtkWidget *search_rev;
+    GtkWidget *quick_rev;
     GtkWidget *find_revealer;
     GtkWidget *find_entry;
     GtkWidget *find_count;
@@ -58,8 +82,40 @@ typedef struct {
     GtkWidget *theme_btns[16];
     guint status_timer;
     bool suppress_find_ui;
+    bool suppress_change;
     bool find_note;
-} App;
+    bool destroying;
+};
+
+/* Prototypes for functions used before their definitions. */
+static void update_ui(App *app);
+static void update_tab_label(App *app, Tab *t);
+static void schedule_status(App *app);
+static void update_find_count(App *app);
+static void session_sync(App *app);
+static void show_error(App *app, const char *msg);
+static void apply_theme(App *app, const AteTheme *theme);
+static Tab *tab_create(App *app);
+static void tab_set_active(App *app, size_t idx);
+static void on_tab_clicked(GtkButton *b, gpointer data);
+static void on_tab_close_clicked(GtkButton *b, gpointer data);
+static void close_tab(App *app, Tab *t);
+static void new_tab(App *app);
+static bool open_path(App *app, const char *path, size_t line, size_t col);
+static void watch_disarm(Tab *t);
+static void watch_arm(Tab *t, const char *path);
+static bool save_current_tab(App *app, Tab *t);
+static bool save_as_dialog(App *app, Tab *t);
+static bool confirm_discard_tab(App *app, Tab *t);
+static bool confirm_discard_all(App *app);
+static void hide_change_bar(Tab *t);
+static void show_change_bar(Tab *t, const char *msg, bool can_reload);
+static void toggle_sidebar(App *app);
+static void show_quick_open(App *app);
+static void show_project_search(App *app);
+static void show_find(App *app);
+static void show_replace(App *app);
+static void goto_line_dialog(App *app);
 
 static char *trim_inplace(char *s) {
     if (!s) return s;
@@ -152,62 +208,209 @@ static void config_load(Config *c) {
 }
 
 static char *build_css(const AteTheme *t) {
-    return g_strdup_printf(
-        "window.ate-window { background-color: %s; color: %s; }\n"
-        "headerbar.ate-header { background-image: none; background-color: %s;"
+    GString *s = g_string_new(NULL);
+#define CSS(...) g_string_append_printf(s, __VA_ARGS__)
+    CSS("window.ate-window { background-color: %s; color: %s; }\n", t->bg,
+        t->fg);
+    CSS("headerbar.ate-header { background-image: none; background-color: %s;"
         " color: %s; border-bottom: 1px solid %s; box-shadow: none;"
-        " min-height: 44px; padding: 0 6px; }\n"
-        "headerbar.ate-header button { background-image: none;"
+        " min-height: 44px; padding: 0 6px; }\n",
+        t->header_bg, t->fg, t->border);
+    CSS("headerbar.ate-header button { background-image: none;"
         " background-color: %s; color: %s; border: 1px solid %s;"
         " border-radius: 6px; box-shadow: none; padding: 4px 7px;"
-        " min-height: 0; min-width: 0; }\n"
-        "headerbar.ate-header button:hover { background-color: %s; }\n"
-        ".ate-title { color: %s; font-weight: 600; }\n"
-        ".ate-subtitle { color: %s; font-size: 11px; }\n"
-        ".ate-editor-wrap { background-color: %s; }\n"
-        ".ate-find-bar { background-color: %s; border-top: 1px solid %s;"
-        " padding: 5px 8px; }\n"
-        ".ate-find-bar entry { background-image: none; background-color: %s;"
-        " color: %s; border: 1px solid %s; border-radius: 6px;"
-        " padding: 4px 8px; box-shadow: none; }\n"
-        ".ate-find-bar button { background-image: none; background-color: %s;"
-        " color: %s; border: 1px solid %s; border-radius: 6px;"
-        " box-shadow: none; padding: 4px 7px; }\n"
-        ".ate-find-bar button:hover { background-color: %s; }\n"
-        ".ate-status { background-color: %s; color: %s;"
-        " border-top: 1px solid %s; padding: 3px 10px; font-size: 11px; }\n"
-        ".ate-status label { color: %s; }\n"
-        ".ate-status .ate-dim { color: %s; }\n"
-        ".ate-status .ate-accent { color: %s; font-weight: 600; }\n"
-        "scrollbar.vertical { background-color: %s; border-left: 1px solid %s; }\n"
-        "scrollbar.vertical slider { background-color: %s; border-radius: 4px;"
-        " min-width: 4px; margin: 2px; }\n"
-        "popover.ate-menu { background-color: %s; color: %s;"
-        " border: 1px solid %s; }\n"
-        "popover.ate-menu button { background-image: none;"
-        " background-color: transparent; color: %s; border: none;"
-        " box-shadow: none; padding: 5px 10px; }\n"
-        "popover.ate-menu button:hover { background-color: %s; }\n"
-        ".ate-menu-title { color: %s; font-size: 11px; font-weight: 600;"
-        " padding: 4px 10px 2px; }\n"
-        ".ate-menu-sep { background-color: %s; min-height: 1px;"
-        " margin: 4px 6px; }\n"
-        ".ate-change-bar { background-color: %s; color: %s;"
-        " border-bottom: 1px solid %s; padding: 5px 8px; font-size: 11px; }\n"
-        ".ate-change-bar label { color: %s; }\n"
-        ".ate-change-bar button { background-image: none;"
-        " background-color: %s; color: %s; border: 1px solid %s;"
-        " border-radius: 6px; box-shadow: none; padding: 4px 8px; }\n"
-        ".ate-change-bar button:hover { background-color: %s; }\n"
-        ".ate-change-bar button:disabled { opacity: 0.45; }\n",
-        t->bg, t->fg, t->header_bg, t->fg, t->border, t->button_bg, t->fg,
-        t->border, t->button_hover, t->fg, t->dim, t->bg, t->header_bg,
-        t->border, t->bg, t->fg, t->border, t->button_bg, t->fg, t->border,
-        t->button_hover, t->status_bg, t->status_fg, t->border, t->status_fg,
-        t->dim, t->cursor, t->bg, t->border, t->dim, t->menu_bg, t->fg,
-        t->border, t->fg, t->button_hover, t->dim, t->border, t->header_bg,
-        t->fg, t->border, t->fg, t->button_bg, t->fg, t->border,
+        " min-height: 0; min-width: 0; }\n",
+        t->button_bg, t->fg, t->border);
+    CSS("headerbar.ate-header button:hover { background-color: %s; }\n",
         t->button_hover);
+    CSS("headerbar.ate-header button:checked { background-color: %s;"
+        " border-color: %s; }\n",
+        t->button_hover, t->cursor);
+    CSS(".ate-title { color: %s; font-weight: 600; }\n", t->fg);
+    CSS(".ate-subtitle { color: %s; font-size: 11px; }\n", t->dim);
+    CSS(".ate-dim { color: %s; }\n", t->dim);
+    CSS(".ate-editor-wrap { background-color: %s; }\n", t->bg);
+    /* Tab strip */
+    CSS(".ate-tabbar { background-color: %s; border-bottom: 1px solid %s; }\n",
+        t->header_bg, t->border);
+    CSS(".ate-tabbar viewport, .ate-tabbar box { background-color: %s; }\n",
+        t->header_bg);
+    CSS(".ate-tabbar scrollbar { background-color: %s; border: none;"
+        " min-height: 6px; }\n",
+        t->header_bg);
+    CSS(".ate-tabbar scrollbar slider { background-color: %s;"
+        " border-radius: 4px; min-width: 24px; min-height: 4px;"
+        " margin: 1px; }\n",
+        t->dim);
+    CSS(".ate-tab { background-color: %s; border: 1px solid %s;"
+        " border-bottom: none; border-radius: 7px 7px 0 0;"
+        " margin: 4px 1px 0 1px; padding: 0; }\n",
+        t->button_bg, t->border);
+    CSS(".ate-tab:hover { background-color: %s; }\n", t->button_hover);
+    CSS(".ate-tab button { background-image: none; background-color: transparent;"
+        " color: %s; border: none; box-shadow: none; padding: 3px 6px;"
+        " min-height: 0; min-width: 0; }\n",
+        t->fg);
+    CSS(".ate-tab button:hover { background-color: transparent; color: %s; }\n",
+        t->cursor);
+    CSS(".ate-tab .ate-tab-close { color: %s; padding: 3px 4px; }\n", t->dim);
+    CSS(".ate-tab .ate-tab-close:hover { color: %s; }\n", t->fg);
+    CSS(".ate-tab.ate-tab-active { background-color: %s; border-color: %s;"
+        " border-bottom: 2px solid %s; }\n",
+        t->bg, t->border, t->cursor);
+    CSS(".ate-tab.ate-tab-active button { color: %s; font-weight: 600; }\n",
+        t->fg);
+    /* Sidebar and search panels */
+    CSS(".ate-sidebar { background-color: %s; border-right: 1px solid %s; }\n",
+        t->header_bg, t->border);
+    CSS(".ate-panel-head { padding: 8px 6px 4px 10px; }\n");
+    CSS(".ate-panel-title { color: %s; font-weight: 600; font-size: 12px; }\n",
+        t->fg);
+    CSS(".ate-panel-path { color: %s; font-size: 11px; padding: 6px 4px; }\n",
+        t->dim);
+    CSS(".ate-panel-foot { border-top: 1px solid %s; margin-top: 4px; }\n",
+        t->border);
+    CSS(".ate-sidebar-empty { padding: 16px; }\n");
+    CSS("treeview.ate-tree { background-color: transparent; color: %s; }\n",
+        t->fg);
+    CSS("treeview.ate-tree:selected, treeview.ate-tree:selected:focus {"
+        " background-color: %s; color: %s; }\n",
+        t->button_hover, t->fg);
+    CSS(".ate-sidebar button { background-image: none; background-color: %s;"
+        " color: %s; border: 1px solid %s; border-radius: 6px;"
+        " box-shadow: none; padding: 4px 7px; min-height: 0; min-width: 0; }\n",
+        t->button_bg, t->fg, t->border);
+    CSS(".ate-sidebar button:hover { background-color: %s; }\n",
+        t->button_hover);
+    CSS(".ate-search-panel { background-color: %s; border-left: 1px solid %s;"
+        " padding: 8px; }\n",
+        t->header_bg, t->border);
+    CSS(".ate-search-panel entry { background-image: none;"
+        " background-color: %s; color: %s; border: 1px solid %s;"
+        " border-radius: 6px; padding: 4px 8px; box-shadow: none; }\n",
+        t->bg, t->fg, t->border);
+    CSS(".ate-search-panel button { background-image: none;"
+        " background-color: %s; color: %s; border: 1px solid %s;"
+        " border-radius: 6px; box-shadow: none; padding: 4px 7px;"
+        " min-height: 0; min-width: 0; }\n",
+        t->button_bg, t->fg, t->border);
+    CSS(".ate-search-panel button:hover { background-color: %s; }\n",
+        t->button_hover);
+    CSS(".ate-search-panel button:checked { background-color: %s;"
+        " color: %s; border-color: %s; }\n",
+        t->sel, t->sel_text, t->cursor);
+    /* Result lists and quick open */
+    CSS(".ate-list { background-color: transparent; }\n");
+    CSS(".ate-list row { padding: 4px 6px; border-radius: 5px; color: %s; }\n",
+        t->fg);
+    CSS(".ate-list row:hover { background-color: %s; }\n", t->button_hover);
+    CSS(".ate-list row:selected, .ate-list row:selected:focus {"
+        " background-color: %s; color: %s; }\n",
+        t->sel, t->sel_text);
+    CSS(".ate-list row:selected .ate-row-title,"
+        " .ate-list row:selected .ate-row-sub { color: %s; }\n",
+        t->sel_text);
+    CSS(".ate-row-title { color: %s; font-weight: 600; }\n", t->fg);
+    CSS(".ate-row-sub { color: %s; font-size: 11px; }\n", t->dim);
+    CSS(".ate-quickopen { background-color: %s; color: %s;"
+        " border: 1px solid %s; border-radius: 10px; padding: 8px;"
+        " box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28); }\n",
+        t->menu_bg, t->fg, t->border);
+    CSS(".ate-quickopen entry { background-image: none; background-color: %s;"
+        " color: %s; border: 1px solid %s; border-radius: 6px;"
+        " padding: 6px 8px; box-shadow: none; }\n",
+        t->bg, t->fg, t->border);
+    CSS(".ate-scrim { background-color: rgba(0, 0, 0, 0.22); }\n");
+    /* Find bar */
+    CSS(".ate-find-bar { background-color: %s; border-top: 1px solid %s;"
+        " padding: 5px 8px; }\n",
+        t->header_bg, t->border);
+    CSS(".ate-find-bar entry { background-image: none; background-color: %s;"
+        " color: %s; border: 1px solid %s; border-radius: 6px;"
+        " padding: 4px 8px; box-shadow: none; }\n",
+        t->bg, t->fg, t->border);
+    CSS(".ate-find-bar button { background-image: none; background-color: %s;"
+        " color: %s; border: 1px solid %s; border-radius: 6px;"
+        " box-shadow: none; padding: 4px 7px; }\n",
+        t->button_bg, t->fg, t->border);
+    CSS(".ate-find-bar button:hover { background-color: %s; }\n",
+        t->button_hover);
+    /* Status bar */
+    CSS(".ate-status { background-color: %s; color: %s;"
+        " border-top: 1px solid %s; padding: 3px 10px; font-size: 11px; }\n",
+        t->status_bg, t->status_fg, t->border);
+    CSS(".ate-status label { color: %s; }\n", t->status_fg);
+    CSS(".ate-status .ate-dim { color: %s; }\n", t->dim);
+    CSS(".ate-status .ate-accent { color: %s; font-weight: 600; }\n",
+        t->cursor);
+    /* Scrollbars */
+    CSS("scrollbar { background-color: %s; border: none; }\n", t->bg);
+    CSS("scrollbar.vertical { border-left: 1px solid %s; }\n", t->border);
+    CSS("scrollbar slider { background-color: %s; border-radius: 4px;"
+        " min-width: 4px; min-height: 4px; margin: 2px; }\n",
+        t->dim);
+    /* Menu popover */
+    CSS("popover.ate-menu { background-color: %s; color: %s;"
+        " border: 1px solid %s; }\n",
+        t->menu_bg, t->fg, t->border);
+    CSS("popover.ate-menu button { background-image: none;"
+        " background-color: transparent; color: %s; border: none;"
+        " box-shadow: none; padding: 5px 10px; }\n",
+        t->fg);
+    CSS("popover.ate-menu button:hover { background-color: %s; }\n",
+        t->button_hover);
+    CSS(".ate-menu-title { color: %s; font-size: 11px; font-weight: 600;"
+        " padding: 4px 10px 2px; }\n",
+        t->dim);
+    CSS(".ate-menu-sep { background-color: %s; min-height: 1px;"
+        " margin: 4px 6px; }\n",
+        t->border);
+    /* External-change notice bar */
+    CSS(".ate-change-bar { background-color: %s; color: %s;"
+        " border-bottom: 1px solid %s; padding: 5px 8px; font-size: 11px; }\n",
+        t->header_bg, t->fg, t->border);
+    CSS(".ate-change-bar label { color: %s; }\n", t->fg);
+    CSS(".ate-change-bar button { background-image: none;"
+        " background-color: %s; color: %s; border: 1px solid %s;"
+        " border-radius: 6px; box-shadow: none; padding: 4px 8px; }\n",
+        t->button_bg, t->fg, t->border);
+    CSS(".ate-change-bar button:hover { background-color: %s; }\n",
+        t->button_hover);
+    CSS(".ate-change-bar button:disabled { opacity: 0.45; }\n");
+    /* Tooltips */
+    CSS("tooltip { background-color: %s; color: %s; border: 1px solid %s;"
+        " border-radius: 6px; padding: 4px 8px; }\n",
+        t->menu_bg, t->fg, t->border);
+    CSS("tooltip * { color: %s; }\n", t->fg);
+    /* In-app dialogs (message, go-to-line, about) */
+    CSS("dialog.ate-dialog, messagedialog.ate-dialog { background-color: %s;"
+        " color: %s; }\n",
+        t->header_bg, t->fg);
+    CSS("dialog.ate-dialog label, messagedialog.ate-dialog label {"
+        " color: %s; }\n",
+        t->fg);
+    CSS("messagedialog.ate-dialog label.dim-label { color: %s; }\n", t->dim);
+    CSS("dialog.ate-dialog button, messagedialog.ate-dialog button {"
+        " background-image: none; background-color: %s; color: %s;"
+        " border: 1px solid %s; border-radius: 6px; box-shadow: none;"
+        " padding: 5px 12px; min-height: 0; }\n",
+        t->button_bg, t->fg, t->border);
+    CSS("dialog.ate-dialog button:hover,"
+        " messagedialog.ate-dialog button:hover { background-color: %s; }\n",
+        t->button_hover);
+    CSS("dialog.ate-dialog entry, dialog.ate-dialog spinbutton {"
+        " background-image: none; background-color: %s; color: %s;"
+        " border: 1px solid %s; border-radius: 6px; box-shadow: none;"
+        " padding: 4px 8px; }\n",
+        t->bg, t->fg, t->border);
+    CSS("dialog.ate-dialog .dialog-action-area button { min-width: 88px; }\n");
+#undef CSS
+    return g_string_free(s, FALSE);
+}
+
+static void style_dialog(GtkWidget *d) {
+    if (!d) return;
+    gtk_style_context_add_class(gtk_widget_get_style_context(d), "ate-dialog");
 }
 
 static void show_error(App *app, const char *msg) {
@@ -215,6 +418,7 @@ static void show_error(App *app, const char *msg) {
         GTK_WINDOW(app->window), GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
         GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE, "%s", msg ? msg : "Error");
     gtk_window_set_title(GTK_WINDOW(d), "ATLAS Edit");
+    style_dialog(d);
     gtk_dialog_run(GTK_DIALOG(d));
     gtk_widget_destroy(d);
 }
@@ -249,7 +453,17 @@ static void update_theme_buttons(App *app) {
     }
 }
 
-static void schedule_status(App *app);
+static void update_tab_label(App *app, Tab *t) {
+    (void)app;
+    if (!t || !t->ed || !t->tab_btn) return;
+    const char *title = ate_editor_title(t->ed);
+    bool mod = ate_editor_modified(t->ed);
+    char *label = g_strdup_printf("%s%s", mod ? "● " : "", title);
+    gtk_button_set_label(GTK_BUTTON(t->tab_btn), label);
+    g_free(label);
+    const char *p = ate_editor_path(t->ed);
+    gtk_widget_set_tooltip_text(t->tab_btn, (p && p[0]) ? p : "Unsaved document");
+}
 
 static void update_ui(App *app) {
     if (!app || !app->ed) return;
@@ -280,53 +494,78 @@ static void update_ui(App *app) {
 
 static void session_sync(App *app) {
     if (!app || !app->cfg.restore_session) return;
-    const char *path = app->ed ? ate_editor_path(app->ed) : NULL;
-    if (!path || !path[0]) {
+    AteSession s;
+    memset(&s, 0, sizeof s);
+    int active_named = -1;
+    for (size_t i = 0; i < app->tab_count && s.tab_count < ATE_MAX_TABS; i++) {
+        Tab *t = app->tabs[i];
+        const char *p = t && t->ed ? ate_editor_path(t->ed) : NULL;
+        if (!p || !p[0]) continue;
+        char *abs = g_canonicalize_filename(p, NULL);
+        if (!abs) continue;
+        if (strlen(abs) >= sizeof s.tabs[0].path) {
+            g_free(abs);
+            continue;
+        }
+        AteSessionTab *st = &s.tabs[s.tab_count];
+        memcpy(st->path, abs, strlen(abs) + 1);
+        st->line = ate_editor_line(t->ed) + 1;
+        st->col = ate_editor_col(t->ed) + 1;
+        if (t == app->tabs[app->active]) active_named = (int)s.tab_count;
+        s.tab_count++;
+        g_free(abs);
+    }
+    if (active_named >= 0)
+        s.active = (size_t)active_named;
+    else
+        s.active = 0;
+    const char *proj = app->pui ? ate_project_ui_project(app->pui) : NULL;
+    if (proj && proj[0] && strlen(proj) < sizeof s.project)
+        memcpy(s.project, proj, strlen(proj) + 1);
+    if (app->pui) s.sidebar = ate_project_ui_sidebar_visible(app->pui);
+    if (s.tab_count == 0 && s.project[0] == '\0') {
         ate_session_remove();
         return;
     }
-    char *abs = g_canonicalize_filename(path, NULL);
-    if (!abs) return;
-    AteSession s;
-    memset(&s, 0, sizeof s);
-    size_t n = strlen(abs);
-    if (n < sizeof s.path) {
-        memcpy(s.path, abs, n + 1);
-        s.line = ate_editor_line(app->ed) + 1;
-        s.col = ate_editor_col(app->ed) + 1;
-        ate_session_save(&s);
-    }
-    g_free(abs);
+    ate_session_save(&s);
 }
 
 static gboolean status_timer_cb(gpointer data) {
     App *app = data;
     app->status_timer = 0;
-    if (!app->ed) return G_SOURCE_REMOVE;
-    AteStatus st = {
-        .path = ate_editor_path(app->ed),
-        .modified = ate_editor_modified(app->ed),
-        .line = ate_editor_line(app->ed) + 1,
-        .col = ate_editor_display_col(app->ed),
-        .lines = ate_editor_lines(app->ed),
-        .lang = ate_editor_lang_name(app->ed),
-        .theme = app->theme->id,
-    };
-    ate_status_write(&st);
+    if (app->destroying) return G_SOURCE_REMOVE;
+    if (app->ed) {
+        AteStatus st = {
+            .path = ate_editor_path(app->ed),
+            .modified = ate_editor_modified(app->ed),
+            .line = ate_editor_line(app->ed) + 1,
+            .col = ate_editor_display_col(app->ed),
+            .lines = ate_editor_lines(app->ed),
+            .lang = ate_editor_lang_name(app->ed),
+            .theme = app->theme->id,
+        };
+        ate_status_write(&st);
+    }
     session_sync(app);
     return G_SOURCE_REMOVE;
 }
 
 static void schedule_status(App *app) {
-    if (!app) return;
+    if (!app || app->destroying) return;
     if (app->status_timer) g_source_remove(app->status_timer);
     app->status_timer = g_timeout_add(180, status_timer_cb, app);
 }
 
-static void update_find_count(App *app);
-
 static void on_editor_changed(void *data) {
-    App *app = data;
+    Tab *t = data;
+    if (!t || !t->app || t->app->destroying) return;
+    App *app = t->app;
+    update_tab_label(app, t);
+    if (app->suppress_change) return;
+    if (t != app->tab) {
+        schedule_status(app);
+        return;
+    }
     update_ui(app);
     schedule_status(app);
     if (!app->suppress_find_ui) {
@@ -341,23 +580,31 @@ static void apply_theme(App *app, const AteTheme *theme) {
     char *css = build_css(theme);
     gtk_css_provider_load_from_data(app->css, css, -1, NULL);
     g_free(css);
-    if (app->ed) ate_editor_set_theme(app->ed, theme);
+    app->suppress_change = true;
+    for (size_t i = 0; i < app->tab_count; i++) {
+        Tab *t = app->tabs[i];
+        if (t && t->ed) ate_editor_set_theme(t->ed, theme);
+    }
+    app->suppress_change = false;
     update_theme_buttons(app);
     update_ui(app);
     schedule_status(app);
 }
 
-static void hide_change_bar(App *app) {
-    if (app && app->change_revealer)
-        gtk_revealer_set_reveal_child(GTK_REVEALER(app->change_revealer), FALSE);
+
+/* ---------- External change watch (per tab) ---------- */
+
+static void hide_change_bar(Tab *t) {
+    if (t && t->change_revealer)
+        gtk_revealer_set_reveal_child(GTK_REVEALER(t->change_revealer), FALSE);
 }
 
-static void show_change_bar(App *app, const char *msg, bool can_reload) {
-    if (!app || !app->change_revealer) return;
-    gtk_label_set_text(GTK_LABEL(app->change_label), msg ? msg : "");
-    if (app->change_reload_btn)
-        gtk_widget_set_sensitive(app->change_reload_btn, can_reload);
-    gtk_revealer_set_reveal_child(GTK_REVEALER(app->change_revealer), TRUE);
+static void show_change_bar(Tab *t, const char *msg, bool can_reload) {
+    if (!t || !t->change_revealer) return;
+    gtk_label_set_text(GTK_LABEL(t->change_label), msg ? msg : "");
+    if (t->change_reload_btn)
+        gtk_widget_set_sensitive(t->change_reload_btn, can_reload);
+    gtk_revealer_set_reveal_child(GTK_REVEALER(t->change_revealer), TRUE);
 }
 
 static bool stat_disk(const char *path, gint64 *sec, gint64 *nsec,
@@ -371,104 +618,106 @@ static bool stat_disk(const char *path, gint64 *sec, gint64 *nsec,
     return true;
 }
 
-static void watch_update_stamp(App *app) {
-    if (!app) return;
-    const char *path = app->ed ? ate_editor_path(app->ed) : NULL;
+static void watch_update_stamp(Tab *t) {
+    if (!t) return;
+    const char *path = t->ed ? ate_editor_path(t->ed) : NULL;
     gint64 sec = 0, nsec = 0;
     goffset size = 0;
     bool exists = stat_disk(path, &sec, &nsec, &size);
-    app->disk_exists = exists;
-    app->disk_mtime_sec = exists ? sec : 0;
-    app->disk_mtime_nsec = exists ? nsec : 0;
-    app->disk_size = exists ? size : 0;
+    t->disk_exists = exists;
+    t->disk_mtime_sec = exists ? sec : 0;
+    t->disk_mtime_nsec = exists ? nsec : 0;
+    t->disk_size = exists ? size : 0;
 }
 
-static void watch_disarm(App *app) {
-    if (!app) return;
-    if (app->change_timer) {
-        g_source_remove(app->change_timer);
-        app->change_timer = 0;
+static void watch_disarm(Tab *t) {
+    if (!t) return;
+    if (t->change_timer) {
+        g_source_remove(t->change_timer);
+        t->change_timer = 0;
     }
-    if (app->monitor) {
-        g_signal_handlers_disconnect_by_data(app->monitor, app);
-        g_file_monitor_cancel(app->monitor);
-        g_object_unref(app->monitor);
-        app->monitor = NULL;
+    if (t->monitor) {
+        g_signal_handlers_disconnect_by_data(t->monitor, t);
+        g_file_monitor_cancel(t->monitor);
+        g_object_unref(t->monitor);
+        t->monitor = NULL;
     }
-    app->disk_exists = false;
-    app->disk_mtime_sec = 0;
-    app->disk_mtime_nsec = 0;
-    app->disk_size = 0;
-    hide_change_bar(app);
+    t->disk_exists = false;
+    t->disk_mtime_sec = 0;
+    t->disk_mtime_nsec = 0;
+    t->disk_size = 0;
+    hide_change_bar(t);
 }
 
 static gboolean check_external_change(gpointer data) {
-    App *app = data;
-    app->change_timer = 0;
-    if (!app->ed) return G_SOURCE_REMOVE;
-    const char *path = ate_editor_path(app->ed);
+    Tab *t = data;
+    App *app = t ? t->app : NULL;
+    if (!t || !app || app->destroying) return G_SOURCE_REMOVE;
+    t->change_timer = 0;
+    if (!t->ed) return G_SOURCE_REMOVE;
+    const char *path = ate_editor_path(t->ed);
     if (!path || !path[0]) return G_SOURCE_REMOVE;
     gint64 sec = 0, nsec = 0;
     goffset size = 0;
     bool exists = stat_disk(path, &sec, &nsec, &size);
     if (!exists) {
-        if (!app->disk_exists) return G_SOURCE_REMOVE;
-        app->disk_exists = false;
-        app->disk_mtime_sec = 0;
-        app->disk_mtime_nsec = 0;
-        app->disk_size = 0;
-        show_change_bar(app,
-                        "File was removed on disk. Save to recreate it.", false);
+        if (!t->disk_exists) return G_SOURCE_REMOVE;
+        t->disk_exists = false;
+        t->disk_mtime_sec = 0;
+        t->disk_mtime_nsec = 0;
+        t->disk_size = 0;
+        show_change_bar(t, "File was removed on disk. Save to recreate it.",
+                        false);
         return G_SOURCE_REMOVE;
     }
-    if (app->disk_exists && sec == app->disk_mtime_sec &&
-        nsec == app->disk_mtime_nsec && size == app->disk_size)
+    if (t->disk_exists && sec == t->disk_mtime_sec &&
+        nsec == t->disk_mtime_nsec && size == t->disk_size)
         return G_SOURCE_REMOVE;
 
     char *disk_data = NULL;
     size_t len = 0;
     char err[256] = "";
     if (ate_file_read(path, &disk_data, &len, err, sizeof err) != 0) {
-        app->disk_exists = true;
-        app->disk_mtime_sec = sec;
-        app->disk_mtime_nsec = nsec;
-        app->disk_size = size;
+        t->disk_exists = true;
+        t->disk_mtime_sec = sec;
+        t->disk_mtime_nsec = nsec;
+        t->disk_size = size;
         char *msg =
             g_strdup_printf("File changed on disk, but could not be read: %s",
                             err);
-        show_change_bar(app, msg, false);
+        show_change_bar(t, msg, false);
         g_free(msg);
         return G_SOURCE_REMOVE;
     }
     bool utf8 = ate_utf8_valid(disk_data, len);
-    bool same = utf8 && ate_editor_matches_data(app->ed, disk_data, len);
+    bool same = utf8 && ate_editor_matches_data(t->ed, disk_data, len);
     free(disk_data);
-    app->disk_exists = true;
-    app->disk_mtime_sec = sec;
-    app->disk_mtime_nsec = nsec;
-    app->disk_size = size;
+    t->disk_exists = true;
+    t->disk_mtime_sec = sec;
+    t->disk_mtime_nsec = nsec;
+    t->disk_size = size;
     if (!utf8) {
-        show_change_bar(app,
+        show_change_bar(t,
                         "File changed on disk (not UTF-8 text); reload skipped.",
                         false);
         return G_SOURCE_REMOVE;
     }
     if (same) {
-        hide_change_bar(app);
+        hide_change_bar(t);
         return G_SOURCE_REMOVE;
     }
-    if (!ate_editor_modified(app->ed)) {
+    if (!ate_editor_modified(t->ed)) {
         char rerr[512] = "";
-        if (ate_editor_reload(app->ed, rerr, sizeof rerr) == 0) {
-            hide_change_bar(app);
+        if (ate_editor_reload(t->ed, rerr, sizeof rerr) == 0) {
+            hide_change_bar(t);
         } else {
             char *msg =
                 g_strdup_printf("Could not reload changed file:\n%s", rerr);
-            show_change_bar(app, msg, true);
+            show_change_bar(t, msg, true);
             g_free(msg);
         }
     } else {
-        show_change_bar(app,
+        show_change_bar(t,
                         "File changed on disk. Reloading will discard your changes.",
                         true);
     }
@@ -481,44 +730,46 @@ static void on_file_monitor_changed(GFileMonitor *mon, GFile *file,
     (void)mon;
     (void)file;
     (void)other;
-    App *app = data;
-    if (!app) return;
+    Tab *t = data;
+    if (!t || !t->app || t->app->destroying) return;
     if (ev == G_FILE_MONITOR_EVENT_PRE_UNMOUNT ||
         ev == G_FILE_MONITOR_EVENT_UNMOUNTED)
         return;
-    if (app->change_timer) g_source_remove(app->change_timer);
-    app->change_timer = g_timeout_add(220, check_external_change, app);
+    if (t->change_timer) g_source_remove(t->change_timer);
+    t->change_timer = g_timeout_add(220, check_external_change, t);
 }
 
-static void watch_arm(App *app, const char *path) {
-    if (!app) return;
-    watch_disarm(app);
+static void watch_arm(Tab *t, const char *path) {
+    if (!t) return;
+    watch_disarm(t);
     if (!path || !path[0]) return;
-    watch_update_stamp(app);
+    watch_update_stamp(t);
     GError *err = NULL;
     GFile *file = g_file_new_for_path(path);
     if (!file) return;
-    app->monitor = g_file_monitor_file(file, G_FILE_MONITOR_NONE, NULL, &err);
-    if (app->monitor)
-        g_signal_connect(app->monitor, "changed",
-                         G_CALLBACK(on_file_monitor_changed), app);
+    t->monitor = g_file_monitor_file(file, G_FILE_MONITOR_NONE, NULL, &err);
+    if (t->monitor)
+        g_signal_connect(t->monitor, "changed",
+                         G_CALLBACK(on_file_monitor_changed), t);
     if (err) g_error_free(err);
     g_object_unref(file);
 }
 
 static void on_change_reload_clicked(GtkButton *b, gpointer data) {
     (void)b;
-    App *app = data;
-    if (!app || !app->ed) return;
-    const char *path = ate_editor_path(app->ed);
+    Tab *t = data;
+    if (!t || !t->app || !t->ed) return;
+    App *app = t->app;
+    const char *path = ate_editor_path(t->ed);
     if (!path || !path[0]) return;
-    if (ate_editor_modified(app->ed)) {
+    if (ate_editor_modified(t->ed)) {
         GtkWidget *d = gtk_message_dialog_new(
             GTK_WINDOW(app->window),
             GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
             GTK_MESSAGE_WARNING, GTK_BUTTONS_NONE, "%s",
             "Reload from disk and discard your unsaved changes?");
         gtk_window_set_title(GTK_WINDOW(d), "ATLAS Edit");
+        style_dialog(d);
         gtk_dialog_add_button(GTK_DIALOG(d), "_Cancel", GTK_RESPONSE_CANCEL);
         gtk_dialog_add_button(GTK_DIALOG(d), "_Reload", GTK_RESPONSE_ACCEPT);
         gtk_dialog_set_default_response(GTK_DIALOG(d), GTK_RESPONSE_CANCEL);
@@ -527,43 +778,44 @@ static void on_change_reload_clicked(GtkButton *b, gpointer data) {
         if (resp != GTK_RESPONSE_ACCEPT) return;
     }
     char err[512] = "";
-    if (ate_editor_reload(app->ed, err, sizeof err) != 0) {
+    if (ate_editor_reload(t->ed, err, sizeof err) != 0) {
         char *msg = g_strdup_printf("Could not reload file:\n%s", err);
-        show_change_bar(app, msg, false);
+        show_change_bar(t, msg, false);
         g_free(msg);
         return;
     }
-    watch_update_stamp(app);
-    hide_change_bar(app);
-    update_ui(app);
+    watch_update_stamp(t);
+    hide_change_bar(t);
+    update_tab_label(app, t);
+    if (t == app->tab) update_ui(app);
     schedule_status(app);
-    ate_editor_focus_text(app->ed);
+    if (t == app->tab) ate_editor_focus_text(t->ed);
 }
 
 static void on_change_dismiss_clicked(GtkButton *b, gpointer data) {
     (void)b;
-    App *app = data;
-    if (!app) return;
-    watch_update_stamp(app);
-    hide_change_bar(app);
-    if (app->ed) ate_editor_focus_text(app->ed);
+    Tab *t = data;
+    if (!t || !t->app) return;
+    watch_update_stamp(t);
+    hide_change_bar(t);
+    if (t == t->app->tab && t->ed) ate_editor_focus_text(t->ed);
 }
 
-static bool confirm_discard(App *app);
+/* ---------- Saving and confirmations ---------- */
 
-static bool save_as_dialog(App *app) {
-    if (!app || !app->ed) return false;
+static bool save_as_dialog(App *app, Tab *t) {
+    if (!app || !t || !t->ed) return false;
     GtkWidget *d = gtk_file_chooser_dialog_new(
         "Save As", GTK_WINDOW(app->window), GTK_FILE_CHOOSER_ACTION_SAVE,
         "_Cancel", GTK_RESPONSE_CANCEL, "_Save", GTK_RESPONSE_ACCEPT, NULL);
     gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(d), TRUE);
-    const char *cur = ate_editor_path(app->ed);
+    const char *cur = ate_editor_path(t->ed);
     if (cur && cur[0]) {
         char *dir = g_path_get_dirname(cur);
         gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(d), dir);
         g_free(dir);
         gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(d),
-                                          ate_editor_title(app->ed));
+                                          ate_editor_title(t->ed));
     } else {
         gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(d), "untitled.txt");
     }
@@ -572,7 +824,7 @@ static bool save_as_dialog(App *app) {
         char *path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(d));
         if (path) {
             char err[512] = "";
-            ok = ate_editor_save(app->ed, path, err, sizeof err);
+            ok = ate_editor_save(t->ed, path, err, sizeof err);
             if (!ok) {
                 char *msg = g_strdup_printf("Could not save file:\n%s", err);
                 show_error(app, msg);
@@ -583,72 +835,440 @@ static bool save_as_dialog(App *app) {
     }
     gtk_widget_destroy(d);
     if (ok) {
-        watch_arm(app, ate_editor_path(app->ed));
-        update_ui(app);
+        watch_arm(t, ate_editor_path(t->ed));
+        update_tab_label(app, t);
+        if (t == app->tab) update_ui(app);
         schedule_status(app);
     }
     return ok;
 }
 
-static bool save_current(App *app) {
-    if (!app || !app->ed) return false;
-    const char *path = ate_editor_path(app->ed);
-    if (!path || !path[0]) return save_as_dialog(app);
+static bool save_current_tab(App *app, Tab *t) {
+    if (!app || !t || !t->ed) return false;
+    const char *path = ate_editor_path(t->ed);
+    if (!path || !path[0]) return save_as_dialog(app, t);
     char err[512] = "";
-    if (!ate_editor_save_current(app->ed, err, sizeof err)) {
+    if (!ate_editor_save_current(t->ed, err, sizeof err)) {
         char *msg = g_strdup_printf("Could not save file:\n%s", err);
         show_error(app, msg);
         g_free(msg);
         return false;
     }
-    watch_arm(app, ate_editor_path(app->ed));
-    update_ui(app);
+    watch_arm(t, ate_editor_path(t->ed));
+    update_tab_label(app, t);
+    if (t == app->tab) update_ui(app);
     schedule_status(app);
     return true;
 }
 
-static bool confirm_discard(App *app) {
-    if (!app || !app->ed || !ate_editor_modified(app->ed)) return true;
-    char *msg =
-        g_strdup_printf("Save changes to \"%s\" before closing?", ate_editor_title(app->ed));
+static bool confirm_discard_tab(App *app, Tab *t) {
+    if (!app || !t || !t->ed || !ate_editor_modified(t->ed)) return true;
+    char *msg = g_strdup_printf("Save changes to \"%s\" before closing?",
+                                ate_editor_title(t->ed));
     GtkWidget *d = gtk_message_dialog_new(
         GTK_WINDOW(app->window), GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
         GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE, "%s", msg);
     g_free(msg);
     gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(d),
                                              "Your changes will be lost if you don't save them.");
+    style_dialog(d);
     gtk_dialog_add_button(GTK_DIALOG(d), "_Cancel", GTK_RESPONSE_CANCEL);
     gtk_dialog_add_button(GTK_DIALOG(d), "_Discard", GTK_RESPONSE_NO);
     gtk_dialog_add_button(GTK_DIALOG(d), "_Save", GTK_RESPONSE_YES);
     gtk_dialog_set_default_response(GTK_DIALOG(d), GTK_RESPONSE_YES);
     int resp = gtk_dialog_run(GTK_DIALOG(d));
     gtk_widget_destroy(d);
-    if (resp == GTK_RESPONSE_YES) return save_current(app);
+    if (resp == GTK_RESPONSE_YES) return save_current_tab(app, t);
     if (resp == GTK_RESPONSE_NO) return true;
     return false;
 }
 
-static bool open_path(App *app, const char *path) {
-    if (!app || !app->ed || !path) return false;
+static bool confirm_discard_all(App *app) {
+    if (!app) return true;
+    for (size_t i = 0; i < app->tab_count; i++) {
+        Tab *t = app->tabs[i];
+        if (t && t->ed && ate_editor_modified(t->ed)) {
+            if (i != app->active) tab_set_active(app, i);
+            if (!confirm_discard_tab(app, t)) return false;
+        }
+    }
+    return true;
+}
+
+/* ---------- Tabs ---------- */
+
+static bool is_pristine_tab(Tab *t) {
+    if (!t || !t->ed) return false;
+    const char *p = ate_editor_path(t->ed);
+    if (p && p[0]) return false;
+    if (ate_editor_modified(t->ed)) return false;
+    return ate_editor_matches_data(t->ed, "", 0);
+}
+
+static size_t tab_index(App *app, Tab *t) {
+    if (!app || !t) return (size_t)-1;
+    for (size_t i = 0; i < app->tab_count; i++)
+        if (app->tabs[i] == t) return i;
+    return (size_t)-1;
+}
+
+static void tab_set_active(App *app, size_t idx) {
+    if (!app || idx >= app->tab_count) return;
+    app->active = idx;
+    app->tab = app->tabs[idx];
+    app->ed = app->tab ? app->tab->ed : NULL;
+    if (app->tab && app->stack && app->tab->page)
+        gtk_stack_set_visible_child(GTK_STACK(app->stack), app->tab->page);
+    for (size_t i = 0; i < app->tab_count; i++) {
+        Tab *t = app->tabs[i];
+        if (!t || !t->tab_holder) continue;
+        GtkStyleContext *sc = gtk_widget_get_style_context(t->tab_holder);
+        if (i == idx)
+            gtk_style_context_add_class(sc, "ate-tab-active");
+        else
+            gtk_style_context_remove_class(sc, "ate-tab-active");
+    }
+    update_tab_label(app, app->tab);
+    update_ui(app);
+    update_find_count(app);
+    schedule_status(app);
+}
+
+static Tab *tab_create(App *app) {
+    if (!app || !app->stack || !app->tabbox) return NULL;
+    if (app->tab_count >= ATE_MAX_TABS) return NULL;
+    Tab *t = g_new0(Tab, 1);
+    t->app = app;
+
+    t->page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    t->change_revealer = gtk_revealer_new();
+    gtk_revealer_set_transition_type(GTK_REVEALER(t->change_revealer),
+                                     GTK_REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
+    gtk_revealer_set_transition_duration(GTK_REVEALER(t->change_revealer), 120);
+    gtk_revealer_set_reveal_child(GTK_REVEALER(t->change_revealer), FALSE);
+    GtkWidget *cbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_style_context_add_class(gtk_widget_get_style_context(cbar),
+                                "ate-change-bar");
+    t->change_label = gtk_label_new("");
+    gtk_label_set_ellipsize(GTK_LABEL(t->change_label), PANGO_ELLIPSIZE_END);
+    gtk_label_set_xalign(GTK_LABEL(t->change_label), 0.0f);
+    gtk_widget_set_hexpand(t->change_label, TRUE);
+    t->change_reload_btn = gtk_button_new_with_label("Reload");
+    gtk_widget_set_tooltip_text(t->change_reload_btn,
+                                "Reload the file from disk");
+    t->change_dismiss_btn = gtk_button_new_with_label("Dismiss");
+    gtk_widget_set_tooltip_text(t->change_dismiss_btn,
+                                "Keep the editor buffer and ignore this change");
+    g_signal_connect(t->change_reload_btn, "clicked",
+                     G_CALLBACK(on_change_reload_clicked), t);
+    g_signal_connect(t->change_dismiss_btn, "clicked",
+                     G_CALLBACK(on_change_dismiss_clicked), t);
+    gtk_box_pack_start(GTK_BOX(cbar), t->change_label, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(cbar), t->change_reload_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(cbar), t->change_dismiss_btn, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(t->change_revealer), cbar);
+    gtk_box_pack_start(GTK_BOX(t->page), t->change_revealer, FALSE, FALSE, 0);
+
+    t->editor_widget = ate_editor_new(&t->ed, app->theme);
+    if (!t->editor_widget || !t->ed) {
+        g_free(t);
+        return NULL;
+    }
+    gtk_widget_set_vexpand(t->editor_widget, TRUE);
+    gtk_box_pack_start(GTK_BOX(t->page), t->editor_widget, TRUE, TRUE, 0);
+    ate_editor_configure(t->ed, app->cfg.font, app->cfg.font_size,
+                         app->cfg.tab_width, app->cfg.auto_indent,
+                         app->cfg.line_numbers);
+    ate_editor_set_change_cb(t->ed, on_editor_changed, t);
+    gtk_container_add(GTK_CONTAINER(app->stack), t->page);
+
+    t->tab_holder = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_style_context_add_class(gtk_widget_get_style_context(t->tab_holder),
+                                "ate-tab");
+    t->tab_btn = gtk_button_new_with_label("Untitled");
+    gtk_button_set_relief(GTK_BUTTON(t->tab_btn), GTK_RELIEF_NONE);
+    gtk_widget_set_focus_on_click(t->tab_btn, FALSE);
+    g_signal_connect(t->tab_btn, "clicked", G_CALLBACK(on_tab_clicked), t);
+    t->tab_close = gtk_button_new_from_icon_name("window-close-symbolic",
+                                                 GTK_ICON_SIZE_MENU);
+    gtk_button_set_relief(GTK_BUTTON(t->tab_close), GTK_RELIEF_NONE);
+    gtk_widget_set_focus_on_click(t->tab_close, FALSE);
+    gtk_style_context_add_class(gtk_widget_get_style_context(t->tab_close),
+                                "ate-tab-close");
+    gtk_widget_set_tooltip_text(t->tab_close, "Close tab (Ctrl+W)");
+    g_signal_connect(t->tab_close, "clicked",
+                     G_CALLBACK(on_tab_close_clicked), t);
+    gtk_box_pack_start(GTK_BOX(t->tab_holder), t->tab_btn, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(t->tab_holder), t->tab_close, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(app->tabbox), t->tab_holder, FALSE, FALSE, 0);
+
+    app->tabs[app->tab_count++] = t;
+    gtk_widget_show_all(t->page);
+    gtk_revealer_set_reveal_child(GTK_REVEALER(t->change_revealer), FALSE);
+    gtk_widget_show_all(t->tab_holder);
+    update_tab_label(app, t);
+    tab_set_active(app, app->tab_count - 1);
+    return t;
+}
+
+static void tab_remove(App *app, size_t idx) {
+    if (!app || idx >= app->tab_count) return;
+    Tab *t = app->tabs[idx];
+    size_t active_before = app->active;
+    bool was_active = (t == app->tab);
+    if (was_active) {
+        app->tab = NULL;
+        app->ed = NULL;
+    }
+    watch_disarm(t);
+    if (t->ed) {
+        ate_editor_set_change_cb(t->ed, NULL, NULL);
+    }
+    if (t->page) {
+        gtk_widget_destroy(t->page);
+        t->page = NULL;
+        t->editor_widget = NULL;
+        t->change_revealer = NULL;
+    }
+    if (t->tab_holder) {
+        gtk_widget_destroy(t->tab_holder);
+        t->tab_holder = NULL;
+    }
+    if (t->ed) {
+        ate_editor_free(t->ed);
+        t->ed = NULL;
+    }
+    for (size_t i = idx; i + 1 < app->tab_count; i++)
+        app->tabs[i] = app->tabs[i + 1];
+    app->tab_count--;
+    app->tabs[app->tab_count] = NULL;
+    g_free(t);
+    if (app->tab_count == 0) {
+        app->active = 0;
+        app->tab = NULL;
+        app->ed = NULL;
+        return;
+    }
+    size_t na;
+    if (idx < active_before)
+        na = active_before - 1;
+    else if (idx == active_before)
+        na = idx < app->tab_count ? idx : app->tab_count - 1;
+    else
+        na = active_before;
+    if (na >= app->tab_count) na = app->tab_count - 1;
+    tab_set_active(app, na);
+}
+
+static void new_tab(App *app) {
+    if (!app) return;
+    if (app->tab && is_pristine_tab(app->tab)) {
+        Tab *t = app->tab;
+        watch_disarm(t);
+        ate_editor_new_document(t->ed);
+        update_tab_label(app, t);
+        update_ui(app);
+        schedule_status(app);
+        ate_editor_focus_text(t->ed);
+        return;
+    }
+    if (app->tab_count >= ATE_MAX_TABS) {
+        show_error(app, "Maximum of 32 tabs is open. Close a tab first.");
+        return;
+    }
+    Tab *t = tab_create(app);
+    if (!t) return;
+    watch_disarm(t);
+    ate_editor_new_document(t->ed);
+    update_tab_label(app, t);
+    update_ui(app);
+    schedule_status(app);
+    ate_editor_focus_text(t->ed);
+}
+
+static void close_tab(App *app, Tab *t) {
+    if (!app || !t) return;
+    size_t idx = tab_index(app, t);
+    if (idx == (size_t)-1) return;
+    if (t->ed && ate_editor_modified(t->ed)) {
+        if (idx != app->active) tab_set_active(app, idx);
+        if (!confirm_discard_tab(app, t)) return;
+    }
+    if (app->tab_count <= 1) {
+        watch_disarm(t);
+        ate_editor_new_document(t->ed);
+        update_tab_label(app, t);
+        update_ui(app);
+        schedule_status(app);
+        ate_editor_focus_text(t->ed);
+        return;
+    }
+    tab_remove(app, idx);
+    if (app->ed) ate_editor_focus_text(app->ed);
+}
+
+static void on_tab_clicked(GtkButton *b, gpointer data) {
+    (void)b;
+    Tab *t = data;
+    if (!t || !t->app) return;
+    App *app = t->app;
+    size_t idx = tab_index(app, t);
+    if (idx == (size_t)-1) return;
+    if (idx != app->active) tab_set_active(app, idx);
+    ate_editor_focus_text(t->ed);
+}
+
+static void on_tab_close_clicked(GtkButton *b, gpointer data) {
+    (void)b;
+    Tab *t = data;
+    if (!t || !t->app) return;
+    close_tab(t->app, t);
+}
+
+static void switch_tab(App *app, long delta) {
+    if (!app || app->tab_count < 2) return;
+    long n = (long)app->tab_count;
+    long cur = (long)app->active;
+    long next = (cur + delta) % n;
+    if (next < 0) next += n;
+    tab_set_active(app, (size_t)next);
+    if (app->ed) ate_editor_focus_text(app->ed);
+}
+
+static void select_tab_index(App *app, size_t idx) {
+    if (!app || idx >= app->tab_count) return;
+    if (idx != app->active) tab_set_active(app, idx);
+    if (app->ed) ate_editor_focus_text(app->ed);
+}
+
+static bool open_path(App *app, const char *path, size_t line, size_t col) {
+    if (!app || !app->stack || !path || !path[0]) return false;
+    char *canon = g_canonicalize_filename(path, NULL);
+    if (!canon) return false;
+    if (g_file_test(canon, G_FILE_TEST_IS_DIR)) {
+        show_error(app, "Cannot open a folder as a file.");
+        g_free(canon);
+        return false;
+    }
+    for (size_t i = 0; i < app->tab_count; i++) {
+        Tab *t = app->tabs[i];
+        const char *p = t && t->ed ? ate_editor_path(t->ed) : NULL;
+        if (!p || !p[0]) continue;
+        char *cp = g_canonicalize_filename(p, NULL);
+        bool same = cp && strcmp(cp, canon) == 0;
+        g_free(cp);
+        if (same) {
+            if (i != app->active) tab_set_active(app, i);
+            if (line > 0)
+                ate_editor_goto_position(t->ed, line, col ? col : 1);
+            update_ui(app);
+            schedule_status(app);
+            ate_editor_focus_text(t->ed);
+            g_free(canon);
+            return true;
+        }
+    }
+    Tab *t = NULL;
+    bool created = false;
+    if (app->tab && is_pristine_tab(app->tab)) {
+        t = app->tab;
+    } else if (app->tab_count < ATE_MAX_TABS) {
+        t = tab_create(app);
+        created = true;
+    } else {
+        show_error(app, "Maximum of 32 tabs is open. Close a tab first.");
+        g_free(canon);
+        return false;
+    }
+    if (!t) {
+        g_free(canon);
+        return false;
+    }
     char err[512] = "";
-    if (ate_editor_open(app->ed, path, err, sizeof err) != 0) {
+    if (ate_editor_open(t->ed, canon, err, sizeof err) != 0) {
+        if (created) {
+            size_t idx = tab_index(app, t);
+            if (idx != (size_t)-1) tab_remove(app, idx);
+            if (app->tab_count == 0) new_tab(app);
+        }
         char *msg = g_strdup_printf("Could not open file:\n%s", err);
         show_error(app, msg);
         g_free(msg);
+        g_free(canon);
         return false;
     }
-    watch_arm(app, ate_editor_path(app->ed));
+    watch_arm(t, ate_editor_path(t->ed));
+    if (line > 0) ate_editor_goto_position(t->ed, line, col ? col : 1);
+    update_tab_label(app, t);
     update_ui(app);
     schedule_status(app);
+    ate_editor_focus_text(t->ed);
+    g_free(canon);
     return true;
 }
+
+/* ---------- Project tools callbacks ---------- */
+
+static void pui_open_cb(void *user, const char *path, size_t line, size_t col) {
+    App *app = user;
+    if (app && !app->destroying) open_path(app, path, line, col);
+}
+
+static void pui_project_changed_cb(void *user, const char *root) {
+    App *app = user;
+    if (!app || app->destroying || !app->pui) return;
+    ate_project_ui_set_project(app->pui, root);
+    schedule_status(app);
+}
+
+static const char *pui_active_path_cb(void *user) {
+    App *app = user;
+    if (!app || !app->ed) return "";
+    const char *p = ate_editor_path(app->ed);
+    return p ? p : "";
+}
+
+static void pui_focus_cb(void *user) {
+    App *app = user;
+    if (app && app->ed) ate_editor_focus_text(app->ed);
+}
+
+static void toggle_sidebar(App *app) {
+    if (!app || !app->pui) return;
+    bool vis = ate_project_ui_sidebar_visible(app->pui);
+    ate_project_ui_set_sidebar_visible(app->pui, !vis);
+    schedule_status(app);
+}
+
+static void show_quick_open(App *app) {
+    if (!app || !app->pui) return;
+    if (ate_project_ui_quick_open_visible(app->pui)) {
+        ate_project_ui_hide_quick_open(app->pui);
+        if (app->ed) ate_editor_focus_text(app->ed);
+    } else {
+        ate_project_ui_show_quick_open(app->pui);
+    }
+}
+
+static void show_project_search(App *app) {
+    if (!app || !app->pui) return;
+    if (ate_project_ui_quick_open_visible(app->pui))
+        ate_project_ui_hide_quick_open(app->pui);
+    if (ate_project_ui_search_visible(app->pui))
+        ate_project_ui_focus_search(app->pui);
+    else
+        ate_project_ui_show_search(app->pui);
+}
+
+
+/* ---------- File dialogs ---------- */
 
 static void on_open_response(GtkWidget *d, int resp, gpointer data) {
     App *app = data;
     if (resp == GTK_RESPONSE_ACCEPT) {
         char *path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(d));
         if (path) {
-            if (confirm_discard(app)) open_path(app, path);
+            open_path(app, path, 0, 0);
             g_free(path);
         }
     }
@@ -680,28 +1300,33 @@ static void open_dialog(App *app) {
 
 static void on_new_clicked(GtkButton *b, gpointer data) {
     (void)b;
-    App *app = data;
-    if (confirm_discard(app)) {
-        ate_editor_new_document(app->ed);
-        watch_disarm(app);
-        update_ui(app);
-        schedule_status(app);
-        ate_editor_focus_text(app->ed);
-    }
+    new_tab(data);
 }
 
 static void on_open_clicked(GtkButton *b, gpointer data) {
     (void)b;
-    App *app = data;
-    open_dialog(app);
+    open_dialog(data);
 }
 
 static void on_save_clicked(GtkButton *b, gpointer data) {
     (void)b;
     App *app = data;
-    save_current(app);
-    ate_editor_focus_text(app->ed);
+    if (!app || !app->tab) return;
+    save_current_tab(app, app->tab);
+    if (app->ed) ate_editor_focus_text(app->ed);
 }
+
+static void on_sidebar_clicked(GtkButton *b, gpointer data) {
+    (void)b;
+    toggle_sidebar(data);
+}
+
+static void on_quickopen_clicked(GtkButton *b, gpointer data) {
+    (void)b;
+    show_quick_open(data);
+}
+
+/* ---------- Find and replace in the active file ---------- */
 
 static void update_find_count(App *app) {
     if (!app || !app->find_count || !app->find_revealer || !app->ed) return;
@@ -723,6 +1348,7 @@ static void update_find_count(App *app) {
 }
 
 static void find_do(App *app, bool forward) {
+    if (!app || !app->ed) return;
     const char *needle = gtk_entry_get_text(GTK_ENTRY(app->find_entry));
     bool cs = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(app->find_case));
     ate_editor_find(app->ed, needle, forward, cs);
@@ -746,9 +1372,15 @@ static void on_replace_changed(GtkEditable *e, gpointer data) {
 }
 static gboolean on_find_key(GtkWidget *w, GdkEventKey *ev, gpointer data) {
     (void)w;
+    App *app = data;
     if ((ev->keyval == GDK_KEY_Return || ev->keyval == GDK_KEY_KP_Enter) &&
         (ev->state & GDK_SHIFT_MASK)) {
-        find_do(data, false);
+        find_do(app, false);
+        return TRUE;
+    }
+    if ((ev->keyval == GDK_KEY_Down || ev->keyval == GDK_KEY_KP_Down) &&
+        app && app->replace_entry && !(ev->state & (GDK_CONTROL_MASK | GDK_SHIFT_MASK | GDK_MOD1_MASK))) {
+        gtk_widget_grab_focus(app->replace_entry);
         return TRUE;
     }
     return FALSE;
@@ -759,7 +1391,7 @@ static void on_find_changed(GtkEditable *e, gpointer data) {
     App *app = data;
     app->find_note = false;
     update_find_count(app);
-    if (!app->find_revealer ||
+    if (!app->ed || !app->find_revealer ||
         !gtk_revealer_get_reveal_child(GTK_REVEALER(app->find_revealer)))
         return;
     const char *needle = gtk_entry_get_text(GTK_ENTRY(app->find_entry));
@@ -807,15 +1439,25 @@ static void on_replace_entry_activate(GtkEntry *e, gpointer data) {
     (void)e;
     on_replace_all(NULL, data);
 }
+static gboolean on_replace_key(GtkWidget *w, GdkEventKey *ev, gpointer data) {
+    (void)w;
+    App *app = data;
+    if ((ev->keyval == GDK_KEY_Up || ev->keyval == GDK_KEY_KP_Up) &&
+        app && app->find_entry && !(ev->state & (GDK_CONTROL_MASK | GDK_SHIFT_MASK | GDK_MOD1_MASK))) {
+        gtk_widget_grab_focus(app->find_entry);
+        return TRUE;
+    }
+    return FALSE;
+}
 static void on_find_close(GtkButton *b, gpointer data) {
     (void)b;
     App *app = data;
     app->find_note = false;
     gtk_revealer_set_reveal_child(GTK_REVEALER(app->find_revealer), FALSE);
-    ate_editor_focus_text(app->ed);
+    if (app->ed) ate_editor_focus_text(app->ed);
 }
 static void show_find(App *app) {
-    if (!app) return;
+    if (!app || !app->ed) return;
     app->find_note = false;
     gtk_revealer_set_reveal_child(GTK_REVEALER(app->find_revealer), TRUE);
     char *sel = NULL;
@@ -831,19 +1473,20 @@ static void show_find(App *app) {
 }
 
 static void show_replace(App *app) {
-    if (!app) return;
+    if (!app || !app->ed) return;
     show_find(app);
-    if (app->replace_entry) {
-        gtk_widget_grab_focus(app->replace_entry);
-        gtk_editable_select_region(GTK_EDITABLE(app->replace_entry), 0, -1);
-    }
+    /* Focus stays in Find so you can type the needle immediately; Down (or
+     * clicking) moves to Replace, Up moves back. */
+    gtk_widget_grab_focus(app->find_entry);
 }
 
 static void goto_line_dialog(App *app) {
+    if (!app || !app->ed) return;
     GtkWidget *d = gtk_dialog_new_with_buttons(
         "Go to Line", GTK_WINDOW(app->window),
         GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT, "_Cancel",
         GTK_RESPONSE_CANCEL, "_Go", GTK_RESPONSE_ACCEPT, NULL);
+    style_dialog(d);
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_container_set_border_width(GTK_CONTAINER(box), 10);
     GtkWidget *label = gtk_label_new("Line number:");
@@ -872,9 +1515,15 @@ static void open_terminal_here(App *app) {
                    "Install ATLAS-Terminal to open folders from ATLAS Edit.");
         return;
     }
-    const char *path = ate_editor_path(app->ed);
-    char *dir = path && path[0] ? g_path_get_dirname(path)
-                                : g_strdup(g_get_home_dir());
+    const char *path = app->ed ? ate_editor_path(app->ed) : NULL;
+    char *dir = NULL;
+    if (path && path[0]) {
+        dir = g_path_get_dirname(path);
+    } else if (app->pui && ate_project_ui_project(app->pui)) {
+        dir = g_strdup(ate_project_ui_project(app->pui));
+    } else {
+        dir = g_strdup(g_get_home_dir());
+    }
     GError *err = NULL;
     gchar *argv[] = {prog, NULL};
     if (!g_spawn_async(dir, argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL,
@@ -889,6 +1538,8 @@ static void open_terminal_here(App *app) {
     g_free(prog);
 }
 
+/* ---------- Menus and shortcuts ---------- */
+
 static void on_theme_clicked(GtkButton *b, gpointer data) {
     App *app = data;
     size_t idx = GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(b), "ate-theme-idx"));
@@ -896,34 +1547,48 @@ static void on_theme_clicked(GtkButton *b, gpointer data) {
     if (t) apply_theme(app, t);
     GtkWidget *pop = gtk_widget_get_ancestor(GTK_WIDGET(b), GTK_TYPE_POPOVER);
     if (pop) gtk_popover_popdown(GTK_POPOVER(pop));
-    ate_editor_focus_text(app->ed);
+    if (app->ed) ate_editor_focus_text(app->ed);
 }
 
 static void popover_action(GtkButton *b, gpointer data);
 
 static void menu_action(App *app, const char *id) {
-    if (!strcmp(id, "find"))
+    if (!id) return;
+    if (!strcmp(id, "newtab")) {
+        new_tab(app);
+    } else if (!strcmp(id, "openfolder")) {
+        if (app->pui) ate_project_ui_choose_folder(app->pui);
+    } else if (!strcmp(id, "quickopen")) {
+        show_quick_open(app);
+    } else if (!strcmp(id, "projectsearch")) {
+        show_project_search(app);
+    } else if (!strcmp(id, "sidebar")) {
+        toggle_sidebar(app);
+    } else if (!strcmp(id, "closetab")) {
+        close_tab(app, app->tab);
+    } else if (!strcmp(id, "find")) {
         show_find(app);
-    else if (!strcmp(id, "replace"))
+    } else if (!strcmp(id, "replace")) {
         show_replace(app);
-    else if (!strcmp(id, "goto"))
+    } else if (!strcmp(id, "goto")) {
         goto_line_dialog(app);
-    else if (!strcmp(id, "terminal"))
+    } else if (!strcmp(id, "terminal")) {
         open_terminal_here(app);
-    else if (!strcmp(id, "comment"))
-        ate_editor_toggle_comment(app->ed);
-    else if (!strcmp(id, "duplicate"))
-        ate_editor_duplicate_line(app->ed);
-    else if (!strcmp(id, "saveas"))
-        save_as_dialog(app);
-    else if (!strcmp(id, "about")) {
+    } else if (!strcmp(id, "comment")) {
+        if (app->ed) ate_editor_toggle_comment(app->ed);
+    } else if (!strcmp(id, "duplicate")) {
+        if (app->ed) ate_editor_duplicate_line(app->ed);
+    } else if (!strcmp(id, "saveas")) {
+        save_as_dialog(app, app->tab);
+    } else if (!strcmp(id, "about")) {
         GtkWidget *d = gtk_about_dialog_new();
+        style_dialog(d);
         gtk_window_set_transient_for(GTK_WINDOW(d), GTK_WINDOW(app->window));
         gtk_about_dialog_set_program_name(GTK_ABOUT_DIALOG(d), "ATLAS Edit");
         gtk_about_dialog_set_version(GTK_ABOUT_DIALOG(d), ATE_VERSION);
         gtk_about_dialog_set_comments(
             GTK_ABOUT_DIALOG(d),
-            "A fast, lightweight text editor with its own buffer and Cairo renderer.");
+            "A fast, lightweight tabbed text editor with its own buffer and Cairo renderer.");
         gtk_about_dialog_set_license_type(GTK_ABOUT_DIALOG(d), GTK_LICENSE_MIT_X11);
         gtk_about_dialog_set_logo_icon_name(GTK_ABOUT_DIALOG(d),
                                             "accessories-text-editor");
@@ -935,10 +1600,10 @@ static void menu_action(App *app, const char *id) {
 static void popover_action(GtkButton *b, gpointer data) {
     App *app = data;
     const char *id = g_object_get_data(G_OBJECT(b), "ate-action");
-    if (id) menu_action(app, id);
     GtkWidget *pop = gtk_widget_get_ancestor(GTK_WIDGET(b), GTK_TYPE_POPOVER);
     if (pop) gtk_popover_popdown(GTK_POPOVER(pop));
-    ate_editor_focus_text(app->ed);
+    if (id) menu_action(app, id);
+    if (app->ed) ate_editor_focus_text(app->ed);
 }
 
 static GtkWidget *menu_button(App *app, GtkWidget *box, const char *label,
@@ -972,10 +1637,19 @@ static GtkWidget *build_popover(App *app) {
     GtkWidget *sep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
     gtk_style_context_add_class(gtk_widget_get_style_context(sep), "ate-menu-sep");
     gtk_box_pack_start(GTK_BOX(box), sep, FALSE, FALSE, 2);
+    menu_button(app, box, "New Tab", "newtab");
+    menu_button(app, box, "Open Folder…", "openfolder");
+    menu_button(app, box, "Quick Open…  (Ctrl+P)", "quickopen");
+    menu_button(app, box, "Search in Project…  (Ctrl+Shift+F)", "projectsearch");
+    menu_button(app, box, "Toggle Sidebar  (Ctrl+B)", "sidebar");
+    menu_button(app, box, "Close Tab  (Ctrl+W)", "closetab");
+    GtkWidget *sep2 = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_style_context_add_class(gtk_widget_get_style_context(sep2), "ate-menu-sep");
+    gtk_box_pack_start(GTK_BOX(box), sep2, FALSE, FALSE, 2);
     menu_button(app, box, "Save As…", "saveas");
-    menu_button(app, box, "Find…", "find");
-    menu_button(app, box, "Replace…", "replace");
-    menu_button(app, box, "Go to Line…", "goto");
+    menu_button(app, box, "Find in File…  (Ctrl+F)", "find");
+    menu_button(app, box, "Replace…  (Ctrl+H)", "replace");
+    menu_button(app, box, "Go to Line…  (Ctrl+G)", "goto");
     menu_button(app, box, "Toggle Comment", "comment");
     menu_button(app, box, "Duplicate Line", "duplicate");
     menu_button(app, box, "Open Terminal Here", "terminal");
@@ -991,11 +1665,26 @@ static gboolean on_window_key(GtkWidget *w, GdkEventKey *ev, gpointer data) {
     App *app = data;
     bool ctrl = (ev->state & GDK_CONTROL_MASK) != 0;
     bool shift = (ev->state & GDK_SHIFT_MASK) != 0;
+    bool alt = (ev->state & GDK_MOD1_MASK) != 0;
+
+    if (alt && !ctrl && !shift && !(ev->state & GDK_SUPER_MASK)) {
+        guint kv = ev->keyval;
+        if (kv >= GDK_KEY_1 && kv <= GDK_KEY_9) {
+            select_tab_index(app, (size_t)(kv - GDK_KEY_1));
+            return TRUE;
+        }
+        if (kv >= GDK_KEY_KP_1 && kv <= GDK_KEY_KP_9) {
+            select_tab_index(app, (size_t)(kv - GDK_KEY_KP_1));
+            return TRUE;
+        }
+    }
     if (ctrl) {
         switch (ev->keyval) {
         case GDK_KEY_n:
         case GDK_KEY_N:
-            on_new_clicked(NULL, app);
+        case GDK_KEY_t:
+        case GDK_KEY_T:
+            new_tab(app);
             return TRUE;
         case GDK_KEY_o:
         case GDK_KEY_O:
@@ -1003,14 +1692,22 @@ static gboolean on_window_key(GtkWidget *w, GdkEventKey *ev, gpointer data) {
             return TRUE;
         case GDK_KEY_s:
         case GDK_KEY_S:
-            if (shift)
-                save_as_dialog(app);
-            else
-                save_current(app);
+            if (shift) {
+                save_as_dialog(app, app->tab);
+            } else if (app->tab) {
+                save_current_tab(app, app->tab);
+            }
+            return TRUE;
+        case GDK_KEY_w:
+        case GDK_KEY_W:
+            if (app->tab) close_tab(app, app->tab);
             return TRUE;
         case GDK_KEY_f:
         case GDK_KEY_F:
-            show_find(app);
+            if (shift)
+                show_project_search(app);
+            else
+                show_find(app);
             return TRUE;
         case GDK_KEY_h:
         case GDK_KEY_H:
@@ -1020,19 +1717,54 @@ static gboolean on_window_key(GtkWidget *w, GdkEventKey *ev, gpointer data) {
         case GDK_KEY_G:
             goto_line_dialog(app);
             return TRUE;
+        case GDK_KEY_p:
+        case GDK_KEY_P:
+            show_quick_open(app);
+            return TRUE;
+        case GDK_KEY_b:
+        case GDK_KEY_B:
+            toggle_sidebar(app);
+            return TRUE;
         case GDK_KEY_q:
         case GDK_KEY_Q:
-            if (confirm_discard(app)) gtk_widget_destroy(app->window);
+            if (confirm_discard_all(app)) gtk_widget_destroy(app->window);
+            return TRUE;
+        case GDK_KEY_Tab:
+        case GDK_KEY_KP_Tab:
+            switch_tab(app, shift ? -1 : 1);
+            return TRUE;
+        case GDK_KEY_ISO_Left_Tab:
+            switch_tab(app, -1);
+            return TRUE;
+        case GDK_KEY_Page_Down:
+        case GDK_KEY_KP_Page_Down:
+            switch_tab(app, 1);
+            return TRUE;
+        case GDK_KEY_Page_Up:
+        case GDK_KEY_KP_Page_Up:
+            switch_tab(app, -1);
             return TRUE;
         default:
             break;
         }
     }
-    if (ev->keyval == GDK_KEY_Escape && app->find_revealer &&
-        gtk_revealer_get_reveal_child(GTK_REVEALER(app->find_revealer))) {
-        gtk_revealer_set_reveal_child(GTK_REVEALER(app->find_revealer), FALSE);
-        ate_editor_focus_text(app->ed);
-        return TRUE;
+    if (ev->keyval == GDK_KEY_Escape) {
+        if (app->pui && ate_project_ui_quick_open_visible(app->pui)) {
+            ate_project_ui_hide_quick_open(app->pui);
+            if (app->ed) ate_editor_focus_text(app->ed);
+            return TRUE;
+        }
+        if (app->pui && ate_project_ui_search_visible(app->pui)) {
+            ate_project_ui_hide_search(app->pui);
+            if (app->ed) ate_editor_focus_text(app->ed);
+            return TRUE;
+        }
+        if (app->find_revealer &&
+            gtk_revealer_get_reveal_child(GTK_REVEALER(app->find_revealer))) {
+            gtk_revealer_set_reveal_child(GTK_REVEALER(app->find_revealer), FALSE);
+            if (app->ed) ate_editor_focus_text(app->ed);
+            return TRUE;
+        }
     }
     return FALSE;
 }
@@ -1041,22 +1773,38 @@ static gboolean on_delete_event(GtkWidget *w, GdkEvent *ev, gpointer data) {
     (void)w;
     (void)ev;
     App *app = data;
-    return confirm_discard(app) ? FALSE : TRUE;
+    return confirm_discard_all(app) ? FALSE : TRUE;
 }
 
 static void on_destroy(GtkWidget *w, gpointer data) {
     (void)w;
     App *app = data;
+    app->destroying = true;
     if (app->status_timer) {
         g_source_remove(app->status_timer);
         app->status_timer = 0;
     }
-    watch_disarm(app);
     session_sync(app);
     ate_status_remove();
-    if (app->ed) {
-        ate_editor_free(app->ed);
-        app->ed = NULL;
+    for (size_t i = 0; i < app->tab_count; i++) {
+        Tab *t = app->tabs[i];
+        if (!t) continue;
+        watch_disarm(t);
+        if (t->ed) {
+            ate_editor_set_change_cb(t->ed, NULL, NULL);
+            ate_editor_free(t->ed);
+            t->ed = NULL;
+        }
+        g_free(t);
+        app->tabs[i] = NULL;
+    }
+    app->tab_count = 0;
+    app->active = 0;
+    app->tab = NULL;
+    app->ed = NULL;
+    if (app->pui) {
+        ate_project_ui_free(app->pui);
+        app->pui = NULL;
     }
     gtk_main_quit();
 }
@@ -1071,14 +1819,14 @@ static void on_drag_received(GtkWidget *w, GdkDragContext *ctx, gint x, gint y,
     (void)info;
     (void)time;
     App *app = user;
+    if (!app || app->destroying) return;
     gchar **uris = gtk_selection_data_get_uris(data);
     if (!uris) return;
     for (int i = 0; uris[i]; i++) {
         char *path = g_filename_from_uri(uris[i], NULL, NULL);
         if (path) {
-            if (confirm_discard(app)) open_path(app, path);
+            open_path(app, path, 0, 0);
             g_free(path);
-            break;
         }
     }
     g_strfreev(uris);
@@ -1111,11 +1859,13 @@ static gboolean on_window_focus(GtkWidget *w, GdkEvent *ev, gpointer data) {
     return FALSE;
 }
 
+
+
 static void build_window(App *app) {
     app->window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_style_context_add_class(gtk_widget_get_style_context(app->window),
                                 "ate-window");
-    gtk_window_set_default_size(GTK_WINDOW(app->window), 1040, 720);
+    gtk_window_set_default_size(GTK_WINDOW(app->window), 1120, 740);
     gtk_window_set_title(GTK_WINDOW(app->window), "ATLAS Edit");
     gtk_window_set_icon_name(GTK_WINDOW(app->window),
                              "accessories-text-editor");
@@ -1132,6 +1882,11 @@ static void build_window(App *app) {
     gtk_style_context_add_class(gtk_widget_get_style_context(hb), "ate-header");
     gtk_header_bar_set_decoration_layout(GTK_HEADER_BAR(hb), ":minimize,maximize,close");
 
+    GtkWidget *sidebar_btn = gtk_button_new_from_icon_name(
+        "sidebar-show-symbolic", GTK_ICON_SIZE_BUTTON);
+    gtk_widget_set_tooltip_text(sidebar_btn, "Toggle sidebar (Ctrl+B)");
+    g_signal_connect(sidebar_btn, "clicked", G_CALLBACK(on_sidebar_clicked),
+                     app);
     GtkWidget *new_btn = gtk_button_new_from_icon_name(
         "document-new-symbolic", GTK_ICON_SIZE_BUTTON);
     gtk_widget_set_tooltip_text(new_btn, "New (Ctrl+N)");
@@ -1144,9 +1899,16 @@ static void build_window(App *app) {
         "document-save-symbolic", GTK_ICON_SIZE_BUTTON);
     gtk_widget_set_tooltip_text(save_btn, "Save (Ctrl+S)");
     g_signal_connect(save_btn, "clicked", G_CALLBACK(on_save_clicked), app);
+    GtkWidget *quick_btn = gtk_button_new_from_icon_name(
+        "system-search-symbolic", GTK_ICON_SIZE_BUTTON);
+    gtk_widget_set_tooltip_text(quick_btn, "Quick open (Ctrl+P)");
+    g_signal_connect(quick_btn, "clicked", G_CALLBACK(on_quickopen_clicked),
+                     app);
+    gtk_header_bar_pack_start(GTK_HEADER_BAR(hb), sidebar_btn);
     gtk_header_bar_pack_start(GTK_HEADER_BAR(hb), new_btn);
     gtk_header_bar_pack_start(GTK_HEADER_BAR(hb), open_btn);
     gtk_header_bar_pack_start(GTK_HEADER_BAR(hb), save_btn);
+    gtk_header_bar_pack_start(GTK_HEADER_BAR(hb), quick_btn);
 
     GtkWidget *title_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_valign(title_box, GTK_ALIGN_CENTER);
@@ -1173,37 +1935,54 @@ static void build_window(App *app) {
     GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_add(GTK_CONTAINER(app->window), vbox);
 
-    app->change_revealer = gtk_revealer_new();
-    gtk_revealer_set_transition_type(GTK_REVEALER(app->change_revealer),
-                                     GTK_REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
-    gtk_revealer_set_transition_duration(GTK_REVEALER(app->change_revealer), 120);
-    gtk_revealer_set_reveal_child(GTK_REVEALER(app->change_revealer), FALSE);
-    GtkWidget *cbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    gtk_style_context_add_class(gtk_widget_get_style_context(cbar),
-                                "ate-change-bar");
-    app->change_label = gtk_label_new("");
-    gtk_label_set_ellipsize(GTK_LABEL(app->change_label), PANGO_ELLIPSIZE_END);
-    gtk_label_set_xalign(GTK_LABEL(app->change_label), 0.0f);
-    gtk_widget_set_hexpand(app->change_label, TRUE);
-    app->change_reload_btn = gtk_button_new_with_label("Reload");
-    gtk_widget_set_tooltip_text(app->change_reload_btn,
-                                "Reload the file from disk");
-    app->change_dismiss_btn = gtk_button_new_with_label("Dismiss");
-    gtk_widget_set_tooltip_text(app->change_dismiss_btn,
-                                "Keep the editor buffer and ignore this change");
-    g_signal_connect(app->change_reload_btn, "clicked",
-                     G_CALLBACK(on_change_reload_clicked), app);
-    g_signal_connect(app->change_dismiss_btn, "clicked",
-                     G_CALLBACK(on_change_dismiss_clicked), app);
-    gtk_box_pack_start(GTK_BOX(cbar), app->change_label, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(cbar), app->change_reload_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(cbar), app->change_dismiss_btn, FALSE, FALSE, 0);
-    gtk_container_add(GTK_CONTAINER(app->change_revealer), cbar);
-    gtk_box_pack_start(GTK_BOX(vbox), app->change_revealer, FALSE, FALSE, 0);
+    /* Tab strip */
+    app->tabbar_scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(app->tabbar_scroll),
+                                   GTK_POLICY_AUTOMATIC, GTK_POLICY_NEVER);
+    gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(app->tabbar_scroll),
+                                        GTK_SHADOW_NONE);
+    gtk_scrolled_window_set_overlay_scrolling(
+        GTK_SCROLLED_WINDOW(app->tabbar_scroll), TRUE);
+    gtk_style_context_add_class(gtk_widget_get_style_context(app->tabbar_scroll),
+                                "ate-tabbar");
+    gtk_widget_set_size_request(app->tabbar_scroll, -1, 34);
+    app->tabbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+    gtk_container_add(GTK_CONTAINER(app->tabbar_scroll), app->tabbox);
+    gtk_box_pack_start(GTK_BOX(vbox), app->tabbar_scroll, FALSE, FALSE, 0);
 
-    app->editor_widget = ate_editor_new(&app->ed, app->theme);
-    gtk_widget_set_vexpand(app->editor_widget, TRUE);
-    gtk_box_pack_start(GTK_BOX(vbox), app->editor_widget, TRUE, TRUE, 0);
+    /* Project tools (sidebar, search panel, quick open overlay) */
+    app->pui = ate_project_ui_new(GTK_WINDOW(app->window), pui_open_cb,
+                                  pui_project_changed_cb, pui_active_path_cb,
+                                  pui_focus_cb, app);
+    app->sidebar_rev = ate_project_ui_sidebar(app->pui);
+    app->search_rev = ate_project_ui_search_panel(app->pui);
+    app->quick_rev = ate_project_ui_quick_open(app->pui);
+    GtkWidget *quick_scrim = ate_project_ui_quick_scrim(app->pui);
+
+    GtkWidget *overlay = gtk_overlay_new();
+    GtkWidget *hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    /* Pin expand explicitly: otherwise hexpand on descendants (labels, search
+     * entries) makes the revealers report themselves as expanding and the box
+     * spreads extra space around each child. */
+    if (app->sidebar_rev) {
+        gtk_widget_set_hexpand(app->sidebar_rev, FALSE);
+        gtk_widget_set_vexpand(app->sidebar_rev, TRUE);
+    }
+    if (app->search_rev) {
+        gtk_widget_set_hexpand(app->search_rev, FALSE);
+        gtk_widget_set_vexpand(app->search_rev, TRUE);
+    }
+    gtk_box_pack_start(GTK_BOX(hbox), app->sidebar_rev, FALSE, FALSE, 0);
+
+    GtkWidget *mainv = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_hexpand(mainv, TRUE);
+    app->stack = gtk_stack_new();
+    gtk_stack_set_transition_type(GTK_STACK(app->stack),
+                                  GTK_STACK_TRANSITION_TYPE_NONE);
+    gtk_stack_set_homogeneous(GTK_STACK(app->stack), FALSE);
+    gtk_widget_set_vexpand(app->stack, TRUE);
+    gtk_widget_set_hexpand(app->stack, TRUE);
+    gtk_box_pack_start(GTK_BOX(mainv), app->stack, TRUE, TRUE, 0);
 
     app->find_revealer = gtk_revealer_new();
     gtk_revealer_set_transition_type(GTK_REVEALER(app->find_revealer),
@@ -1217,12 +1996,13 @@ static void build_window(App *app) {
     GtkWidget *rrow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     app->find_entry = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(app->find_entry), "Find in file");
-    gtk_entry_set_width_chars(GTK_ENTRY(app->find_entry), 28);
+    gtk_entry_set_width_chars(GTK_ENTRY(app->find_entry), 16);
+    gtk_widget_set_hexpand(app->find_entry, TRUE);
     g_signal_connect(app->find_entry, "activate", G_CALLBACK(on_find_next), app);
     g_signal_connect(app->find_entry, "key-press-event", G_CALLBACK(on_find_key), app);
     g_signal_connect(app->find_entry, "changed", G_CALLBACK(on_find_changed), app);
     app->find_count = gtk_label_new("");
-    gtk_widget_set_size_request(app->find_count, 92, -1);
+    gtk_widget_set_size_request(app->find_count, 72, -1);
     gtk_style_context_add_class(gtk_widget_get_style_context(app->find_count),
                                 "ate-dim");
     app->find_case = gtk_toggle_button_new_with_label("Aa");
@@ -1250,11 +2030,14 @@ static void build_window(App *app) {
     app->replace_entry = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(app->replace_entry),
                                    "Replace with");
-    gtk_entry_set_width_chars(GTK_ENTRY(app->replace_entry), 28);
+    gtk_entry_set_width_chars(GTK_ENTRY(app->replace_entry), 16);
+    gtk_widget_set_hexpand(app->replace_entry, TRUE);
     g_signal_connect(app->replace_entry, "activate",
                      G_CALLBACK(on_replace_entry_activate), app);
     g_signal_connect(app->replace_entry, "changed",
                      G_CALLBACK(on_replace_changed), app);
+    g_signal_connect(app->replace_entry, "key-press-event",
+                     G_CALLBACK(on_replace_key), app);
     app->replace_all_btn = gtk_button_new_with_label("Replace All");
     gtk_widget_set_tooltip_text(app->replace_all_btn,
                                 "Replace every literal match (one undo step)");
@@ -1265,7 +2048,15 @@ static void build_window(App *app) {
     gtk_box_pack_start(GTK_BOX(fbox), frow, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(fbox), rrow, FALSE, FALSE, 0);
     gtk_container_add(GTK_CONTAINER(app->find_revealer), fbox);
-    gtk_box_pack_start(GTK_BOX(vbox), app->find_revealer, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(mainv), app->find_revealer, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(hbox), mainv, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(hbox), app->search_rev, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(overlay), hbox);
+    if (quick_scrim) gtk_overlay_add_overlay(GTK_OVERLAY(overlay), quick_scrim);
+    if (app->quick_rev)
+        gtk_overlay_add_overlay(GTK_OVERLAY(overlay), app->quick_rev);
+    gtk_box_pack_start(GTK_BOX(vbox), overlay, TRUE, TRUE, 0);
 
     GtkWidget *status = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_style_context_add_class(gtk_widget_get_style_context(status), "ate-status");
@@ -1299,30 +2090,33 @@ static void build_window(App *app) {
     g_signal_connect(app->window, "drag-data-received",
                      G_CALLBACK(on_drag_received), app);
 
-    ate_editor_configure(app->ed, app->cfg.font, app->cfg.font_size,
-                         app->cfg.tab_width, app->cfg.auto_indent,
-                         app->cfg.line_numbers);
-    ate_editor_set_change_cb(app->ed, on_editor_changed, app);
     apply_theme(app, app->theme);
 }
 
 static void print_usage(const char *prog) {
-    printf("ATLAS Edit %s — lightweight text editor\n"
-           "Usage: %s [options] [file]\n\n"
+    printf("ATLAS Edit %s — lightweight tabbed text editor\n"
+           "Usage: %s [options] [file...]\n\n"
            "Options:\n"
+           "  --project DIR      open DIR as the project (sidebar, quick open,\n"
+           "                     project search)\n"
            "  --theme NAME       use a theme (blue-rose, rose, midnight, nord, paper)\n"
            "  --line N           jump to line N after opening\n"
-           "  --no-restore       start with a blank buffer, skipping session restore\n"
+           "  --no-restore       start with a blank tab, skipping session restore\n"
            "  --status [--json]  print the published ATLAS status JSON\n"
            "  --mesh [--json]    print sibling ATLAS constellation nodes\n"
            "  --version          print version\n"
-           "  --help             show this help\n",
+           "  --help             show this help\n\n"
+           "Tabs: Ctrl+T / Ctrl+W new/close, Ctrl+Tab / Ctrl+Shift+Tab switch,\n"
+           "Alt+1..9 select a tab, Ctrl+P quick open, Ctrl+Shift+F project search,\n"
+           "Ctrl+B toggle sidebar.\n",
            ATE_VERSION, prog);
 }
 
 int main(int argc, char **argv) {
     const char *theme_override = NULL;
-    const char *open_file = NULL;
+    const char *project_override = NULL;
+    const char *files[ATE_MAX_TABS];
+    int nfiles = 0;
     long goto_line = 0;
     bool status_mode = false;
     bool mesh_mode = false;
@@ -1362,8 +2156,23 @@ int main(int argc, char **argv) {
             goto_line = strtol(argv[++i], NULL, 10);
             continue;
         }
+        if (!strcmp(a, "--project")) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "atlas-edit: --project needs a directory\n");
+                return 2;
+            }
+            project_override = argv[++i];
+            continue;
+        }
         if (!strcmp(a, "--")) {
-            if (i + 1 < argc) open_file = argv[i + 1];
+            for (int j = i + 1; j < argc; j++) {
+                if (nfiles >= ATE_MAX_TABS) {
+                    fprintf(stderr, "atlas-edit: too many files; ignoring '%s'\n",
+                            argv[j]);
+                    continue;
+                }
+                files[nfiles++] = argv[j];
+            }
             break;
         }
         if (a[0] == '-' && a[1]) {
@@ -1371,7 +2180,11 @@ int main(int argc, char **argv) {
             print_usage(argv[0]);
             return 2;
         }
-        open_file = a;
+        if (nfiles >= ATE_MAX_TABS) {
+            fprintf(stderr, "atlas-edit: too many files; ignoring '%s'\n", a);
+            continue;
+        }
+        files[nfiles++] = a;
     }
     if (status_mode) return ate_status_print_json();
     if (mesh_mode) return ate_mesh_print(json_mode);
@@ -1394,46 +2207,113 @@ int main(int argc, char **argv) {
     build_window(&app);
     gtk_widget_show_all(app.window);
     gtk_revealer_set_reveal_child(GTK_REVEALER(app.find_revealer), FALSE);
-    gtk_revealer_set_reveal_child(GTK_REVEALER(app.change_revealer), FALSE);
-    refresh_mesh(&app);
-    if (app.find_entry) {
-        GtkWidget *parent = gtk_widget_get_parent(app.find_entry);
-        (void)parent;
+    if (app.sidebar_rev)
+        gtk_revealer_set_reveal_child(GTK_REVEALER(app.sidebar_rev), FALSE);
+    if (app.search_rev)
+        gtk_revealer_set_reveal_child(GTK_REVEALER(app.search_rev), FALSE);
+    if (app.quick_rev)
+        gtk_revealer_set_reveal_child(GTK_REVEALER(app.quick_rev), FALSE);
+    for (size_t i = 0; i < app.tab_count; i++) {
+        if (app.tabs[i] && app.tabs[i]->change_revealer)
+            gtk_revealer_set_reveal_child(
+                GTK_REVEALER(app.tabs[i]->change_revealer), FALSE);
     }
+    refresh_mesh(&app);
 
-    if (open_file) {
-        if (g_file_test(open_file, G_FILE_TEST_EXISTS)) {
-            open_path(&app, open_file);
-        } else {
-            ate_editor_new_document_path(app.ed, open_file);
-            watch_arm(&app, ate_editor_path(app.ed));
-            update_ui(&app);
-            schedule_status(&app);
-        }
-    } else {
-        bool restored = false;
+    /* Restore a previous session only when no files were given. */
+    if (nfiles == 0 && !no_restore && app.cfg.restore_session) {
         AteSession sess;
-        if (!no_restore && app.cfg.restore_session &&
-            ate_session_load(&sess) &&
-            g_file_test(sess.path, G_FILE_TEST_IS_REGULAR)) {
-            char err[512] = "";
-            if (ate_editor_open(app.ed, sess.path, err, sizeof err) == 0) {
-                watch_arm(&app, ate_editor_path(app.ed));
-                update_ui(&app);
-                schedule_status(&app);
-                if (goto_line <= 0)
-                    ate_editor_goto_position(app.ed, sess.line, sess.col);
-                restored = true;
+        if (ate_session_load(&sess)) {
+            Tab *restored[ATE_MAX_TABS];
+            size_t orig[ATE_MAX_TABS];
+            size_t rn = 0;
+            for (size_t i = 0; i < sess.tab_count && rn < ATE_MAX_TABS; i++) {
+                if (!g_file_test(sess.tabs[i].path, G_FILE_TEST_IS_REGULAR))
+                    continue;
+                size_t line = sess.tabs[i].line;
+                size_t col = sess.tabs[i].col ? sess.tabs[i].col : 1;
+                if (open_path(&app, sess.tabs[i].path, line, col) && app.tab) {
+                    restored[rn] = app.tab;
+                    orig[rn] = i;
+                    rn++;
+                }
+            }
+            if (sess.project[0] && g_file_test(sess.project, G_FILE_TEST_IS_DIR))
+                ate_project_ui_set_project(app.pui, sess.project);
+            if (sess.sidebar) ate_project_ui_set_sidebar_visible(app.pui, TRUE);
+            if (rn > 0) {
+                size_t want = sess.active < sess.tab_count ? sess.active : 0;
+                size_t best = 0;
+                for (size_t k = 0; k < rn; k++) {
+                    if (orig[k] == want) {
+                        best = k;
+                        break;
+                    }
+                    if (orig[k] < want) best = k;
+                }
+                size_t idx = tab_index(&app, restored[best]);
+                if (idx != (size_t)-1) tab_set_active(&app, idx);
             }
         }
-        if (!restored) {
-            ate_editor_new_document(app.ed);
-            update_ui(&app);
-            schedule_status(&app);
+    }
+
+    if (project_override && project_override[0]) {
+        char *canon = g_canonicalize_filename(project_override, NULL);
+        if (canon && g_file_test(canon, G_FILE_TEST_IS_DIR)) {
+            ate_project_ui_set_project(app.pui, canon);
+            ate_project_ui_set_sidebar_visible(app.pui, TRUE);
+        } else {
+            char *msg = g_strdup_printf("Project folder not found:\n%s",
+                                         project_override);
+            show_error(&app, msg);
+            g_free(msg);
+        }
+        g_free(canon);
+    }
+
+    if (nfiles > 0) {
+        Tab *first_tab = NULL;
+        for (int i = 0; i < nfiles; i++) {
+            const char *path = files[i];
+            if (g_file_test(path, G_FILE_TEST_EXISTS)) {
+                if (open_path(&app, path, 0, 0) && !first_tab)
+                    first_tab = app.tab;
+            } else {
+                Tab *t = NULL;
+                if (app.tab && is_pristine_tab(app.tab)) {
+                    t = app.tab;
+                } else if (app.tab_count < ATE_MAX_TABS) {
+                    t = tab_create(&app);
+                }
+                if (t) {
+                    watch_disarm(t);
+                    ate_editor_new_document_path(t->ed, path);
+                    update_tab_label(&app, t);
+                    update_ui(&app);
+                    schedule_status(&app);
+                    if (!first_tab) first_tab = t;
+                }
+            }
+        }
+        if (first_tab) {
+            size_t idx = tab_index(&app, first_tab);
+            if (idx != (size_t)-1) tab_set_active(&app, idx);
+        }
+        if (!project_override) {
+            char *first = g_canonicalize_filename(files[0], NULL);
+            if (first) {
+                char *dir = g_path_get_dirname(first);
+                if (dir && g_file_test(dir, G_FILE_TEST_IS_DIR))
+                    ate_project_ui_set_project(app.pui, dir);
+                g_free(dir);
+                g_free(first);
+            }
         }
     }
-    if (goto_line > 0) ate_editor_goto_line(app.ed, (size_t)goto_line);
-    ate_editor_focus_text(app.ed);
+
+    if (app.tab_count == 0) new_tab(&app);
+    if (goto_line > 0 && app.ed) ate_editor_goto_line(app.ed, (size_t)goto_line);
+    if (app.ed) ate_editor_focus_text(app.ed);
 
     gtk_main();
     if (app.css) g_object_unref(app.css);
