@@ -1,5 +1,6 @@
 #include "ui/editor.h"
 
+#include "core/extension.h"
 #include "core/highlight.h"
 #include "core/search.h"
 
@@ -24,6 +25,8 @@ struct AteEditor {
     int tab_width;
     bool auto_indent;
     bool show_line_numbers;
+    bool relative_line_numbers;
+    bool show_indent_guides;
     double char_w;
     double line_h;
     double top_pad;
@@ -76,6 +79,29 @@ static void set_color(cairo_t *cr, const char *hex) {
     double r = 0.8, g = 0.8, b = 0.8;
     parse_hex(hex, &r, &g, &b);
     cairo_set_source_rgb(cr, r, g, b);
+}
+
+static void set_color_alpha(cairo_t *cr, const char *hex, double alpha) {
+    double r = 0.8, g = 0.8, b = 0.8;
+    parse_hex(hex, &r, &g, &b);
+    cairo_set_source_rgba(cr, r, g, b, alpha);
+}
+
+/* Leading whitespace width in display columns; tabs advance to the next
+ * indent stop. */
+static size_t leading_indent_cols(const char *s, size_t len, int tab_width) {
+    size_t col = 0;
+    int tw = tab_width > 0 ? tab_width : 4;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] == ' ') {
+            col++;
+        } else if (s[i] == '\t') {
+            col = (col / (size_t)tw + 1) * (size_t)tw;
+        } else {
+            break;
+        }
+    }
+    return col;
 }
 
 static void update_scroll(AteEditor *ed) {
@@ -752,6 +778,50 @@ static void on_size_allocate(GtkWidget *w, GdkRectangle *alloc, gpointer data) {
     update_scroll(ed);
 }
 
+static void draw_indent_guides(AteEditor *ed, cairo_t *cr, int width,
+                                int height, double gw, double gap,
+                                double scroll_y, double scroll_x, size_t first,
+                                size_t last) {
+    if (!ed->show_indent_guides) return;
+    const AteExtension *ext = ate_lang_extension(ed->lang);
+    if (ext && !ext->indent_guides) return;
+    int iw = (ext && ext->indent_width > 0) ? ext->indent_width
+                                            : ed->tab_width;
+    if (iw < 1) iw = 4;
+    if (iw > 12) iw = 12;
+    double bw = ed->char_w * 0.32;
+    if (bw < 2.0) bw = 2.0;
+    if (bw > 4.0) bw = 4.0;
+    const char *color = (ext && ext->indent_guide_color)
+                            ? ext->indent_guide_color
+                            : NULL;
+    cairo_save(cr);
+    cairo_rectangle(cr, gw, 0, width - gw, height);
+    cairo_clip(cr);
+    if (color)
+        set_color_alpha(cr, color, 0.9);
+    else
+        set_color_alpha(cr, ed->theme->dim, 0.30);
+    double origin = gw + gap - scroll_x;
+    for (size_t i = first; i <= last && i < ed->buf.count; i++) {
+        const AteLine *l = &ed->buf.lines[i];
+        if (!l->data || l->len == 0) continue;
+        size_t cols = leading_indent_cols(l->data, l->len, ed->tab_width);
+        if (cols == 0) continue;
+        double y = ed->top_pad + (double)i * ed->line_h - scroll_y;
+        if (y + ed->line_h < 0 || y > height) continue;
+        cairo_new_path(cr);
+        for (size_t k = 0; k < cols; k += (size_t)iw) {
+            double x = origin + (double)k * ed->char_w;
+            if (x + bw < gw) continue;
+            if (x > width) break;
+            cairo_rectangle(cr, x, y + 3.0, bw, ed->line_h - 6.0);
+        }
+        cairo_fill(cr);
+    }
+    cairo_restore(cr);
+}
+
 static gboolean on_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
     AteEditor *ed = data;
     int width = gtk_widget_get_allocated_width(w);
@@ -794,6 +864,9 @@ static gboolean on_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
     if (last >= ed->buf.count) last = ed->buf.count ? ed->buf.count - 1 : 0;
     if (ed->buf.count == 0) return TRUE;
     ensure_hl_states(ed, last);
+
+    draw_indent_guides(ed, cr, width, height, gw, gap, scroll_y, scroll_x,
+                       first, last);
 
     /* Selection backgrounds. */
     if (has_sel) {
@@ -859,7 +932,13 @@ static gboolean on_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
 
         if (gw > 0) {
             char num[32];
-            snprintf(num, sizeof num, "%zu", i + 1);
+            if (ed->relative_line_numbers && i != ed->cur_line) {
+                size_t dist = i > ed->cur_line ? i - ed->cur_line
+                                               : ed->cur_line - i;
+                snprintf(num, sizeof num, "%zu", dist);
+            } else {
+                snprintf(num, sizeof num, "%zu", i + 1);
+            }
             pango_layout_set_text(ed->layout, num, -1);
             pango_layout_set_attributes(ed->layout, NULL);
             PangoRectangle ext;
@@ -1501,7 +1580,8 @@ static gboolean on_focus_change(GtkWidget *w, GdkEventFocus *ev, gpointer data) 
 
 void ate_editor_configure(AteEditor *ed, const char *font_family, int font_size,
                           int tab_width, bool auto_indent,
-                          bool show_line_numbers) {
+                          bool show_line_numbers, bool relative_line_numbers,
+                          bool show_indent_guides) {
     if (!ed) return;
     if (font_family && font_family[0]) {
         snprintf(ed->font_family, sizeof ed->font_family, "%s", font_family);
@@ -1510,6 +1590,8 @@ void ate_editor_configure(AteEditor *ed, const char *font_family, int font_size,
     if (tab_width >= 1 && tab_width <= 12) ed->tab_width = tab_width;
     ed->auto_indent = auto_indent;
     ed->show_line_numbers = show_line_numbers;
+    ed->relative_line_numbers = relative_line_numbers;
+    ed->show_indent_guides = show_indent_guides;
     update_font(ed);
 }
 
@@ -1523,6 +1605,8 @@ GtkWidget *ate_editor_new(AteEditor **out, const AteTheme *theme) {
     ed->tab_width = 4;
     ed->auto_indent = true;
     ed->show_line_numbers = true;
+    ed->relative_line_numbers = false;
+    ed->show_indent_guides = true;
     ed->cursor_visible = true;
     ed->lang = ATE_LANG_PLAIN;
 

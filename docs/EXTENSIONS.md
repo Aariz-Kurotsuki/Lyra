@@ -57,6 +57,9 @@ Fields:
 | `quotes` | Characters that start string literals (default `"'`). |
 | `keywords` | Space-separated keyword tokens. |
 | `types` | Space-separated type tokens. |
+| `indent_guides` | `true`/`false`: draw indentation guide blocks for this language (default `true`; also depends on the global Settings toggle). |
+| `indent_width` | Indent guide spacing in columns, 1–12 (default: the editor `tab_width`, 4). Invalid values are ignored. |
+| `indent_guide_color` | Optional `#rrggbb` color for the guide blocks. Without it, Lyra uses a subtle blend of the current theme's dim color. Invalid colors are ignored. |
 | `name` | Display name shown in the status bar (defaults to `id`). |
 
 Language matching uses exact `filenames` and case-insensitive `extensions`
@@ -90,7 +93,17 @@ block_end=///
 quotes="
 keywords=func cycle if elif else switch case while each in true false none and or not resonate foreign break continue probe as pulse try catch letx from throttle
 types=any int float str bool void list func map
+indent_guides=true
+indent_width=4
+indent_guide_color=#3b4a63
 ```
+
+The last three keys ship the indentation guide blocks with the BloomX
+language: whenever a line begins with spaces or tabs, a column of small blocks
+is drawn at each indentation stop (tabs count as advancing to the next
+`indent_width`/tab stop) in the extension's color. The global **Settings**
+toggle can still turn guide blocks off for all languages; `indent_guides=false`
+turns them off for just this language.
 
 Usage:
 

@@ -103,6 +103,7 @@ static void ext_free(AteExtension *e) {
     free(e->quotes);
     free(e->keywords);
     free(e->types);
+    free(e->indent_guide_color);
     free(e->hosts);
     free(e->repo_url);
     free(e->file_url);
@@ -156,10 +157,37 @@ static char *normalize_ext_list(const char *list) {
     return out;
 }
 
+static bool parse_bool_value(const char *v, bool *out) {
+    if (!v || !out) return false;
+    if (eq_nocase(v, "true") || eq_nocase(v, "1") || eq_nocase(v, "yes") ||
+        eq_nocase(v, "on")) {
+        *out = true;
+        return true;
+    }
+    if (eq_nocase(v, "false") || eq_nocase(v, "0") || eq_nocase(v, "no") ||
+        eq_nocase(v, "off")) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+static bool valid_hex_color(const char *s) {
+    if (!s || s[0] != '#' || strlen(s) != 7) return false;
+    for (int i = 1; i < 7; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+              (c >= 'A' && c <= 'F')))
+            return false;
+    }
+    return true;
+}
+
 static bool parse_manifest(char *data, AteExtension *e, char *err, size_t errsz) {
     int kind = -1;
     int format = 0;
     bool oom = false;
+    e->indent_guides = true;
     char *p = data;
     while (p && *p) {
         char *line = p;
@@ -239,6 +267,44 @@ static bool parse_manifest(char *data, AteExtension *e, char *err, size_t errsz)
             set_field(&e->keywords, v, vlen, &oom);
         } else if (!strcmp(key, "types")) {
             set_field(&e->types, v, vlen, &oom);
+        } else if (!strcmp(key, "indent_guides")) {
+            char *val = trim_copy(v, vlen);
+            if (!val) {
+                oom = true;
+            } else {
+                bool b;
+                if (parse_bool_value(val, &b)) e->indent_guides = b;
+                free(val);
+            }
+        } else if (!strcmp(key, "indent_width")) {
+            char *val = trim_copy(v, vlen);
+            if (!val) {
+                oom = true;
+            } else {
+                char *end = NULL;
+                long n = strtol(val, &end, 10);
+                if (end != val && *end == '\0' && n >= 1 && n <= 12)
+                    e->indent_width = (int)n;
+                free(val);
+            }
+        } else if (!strcmp(key, "indent_guide_color")) {
+            char *val = trim_copy(v, vlen);
+            if (!val) {
+                oom = true;
+            } else {
+                size_t n = strlen(val);
+                if (n >= 2 &&
+                    (val[0] == '"' || val[0] == '\'') && val[n - 1] == val[0]) {
+                    memmove(val, val + 1, n - 2);
+                    val[n - 2] = '\0';
+                }
+                if (valid_hex_color(val)) {
+                    free(e->indent_guide_color);
+                    e->indent_guide_color = dup_str(val);
+                    if (!e->indent_guide_color) oom = true;
+                }
+                free(val);
+            }
         } else if (!strcmp(key, "hosts")) {
             set_field(&e->hosts, v, vlen, &oom);
         } else if (!strcmp(key, "repo_url")) {

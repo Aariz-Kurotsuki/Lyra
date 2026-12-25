@@ -31,7 +31,8 @@ const char *ate_editor_lang_name(const AteEditor *ed);
 void ate_editor_set_theme(AteEditor *ed, const AteTheme *theme);
 void ate_editor_configure(AteEditor *ed, const char *font_family, int font_size,
                           int tab_width, bool auto_indent,
-                          bool show_line_numbers);
+                          bool show_line_numbers, bool relative_line_numbers,
+                          bool show_indent_guides);
 void ate_editor_focus_text(AteEditor *ed);
 void ate_editor_grab_focus(AteEditor *ed);
 void ate_editor_free(AteEditor *ed);

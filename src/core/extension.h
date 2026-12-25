@@ -22,7 +22,7 @@ typedef enum {
     ATE_EXT_HOST
 } AteExtKind;
 
-typedef struct {
+typedef struct AteExtension {
     char *id;
     char *name;
     AteExtKind kind;
@@ -35,6 +35,10 @@ typedef struct {
     char *quotes;       /* string delimiter characters, default "'" + """ */
     char *keywords;
     char *types;
+    /* indentation guide blocks (language extensions) */
+    bool indent_guides;      /* true by default; manifest may disable */
+    int indent_width;        /* 0 = use editor tab width, else 1..12 */
+    char *indent_guide_color; /* optional #rrggbb block color */
     /* host */
     char *hosts;     /* comma/space separated host names */
     char *repo_url;  /* template; {host} {owner} {repo} */

@@ -34,6 +34,8 @@ typedef struct {
     int tab_width;
     bool auto_indent;
     bool line_numbers;
+    bool relative_line_numbers;
+    bool indent_guides;
     bool restore_session;
     int header_transparency; /* percent 0..80, default 0 (opaque) */
     bool header_blur;        /* ask compositor to blur behind header bars */
@@ -150,6 +152,7 @@ static void show_find(App *app);
 static void show_replace(App *app);
 static void goto_line_dialog(App *app);
 static void panel_glass_dialog(App *app);
+static void apply_editor_config(App *app);
 static void show_home(App *app);
 static void recent_add(App *app, const char *path);
 static void home_refresh_recent(App *app);
@@ -188,6 +191,8 @@ static void config_defaults(Config *c) {
     c->tab_width = 4;
     c->auto_indent = true;
     c->line_numbers = true;
+    c->relative_line_numbers = true;
+    c->indent_guides = true;
     c->restore_session = true;
     c->header_transparency = 0;
     c->header_blur = false;
@@ -256,6 +261,12 @@ static void config_load(Config *c) {
         } else if (!strcmp(key, "line_numbers")) {
             bool b;
             if (parse_bool(val, &b)) c->line_numbers = b;
+        } else if (!strcmp(key, "relative_line_numbers")) {
+            bool b;
+            if (parse_bool(val, &b)) c->relative_line_numbers = b;
+        } else if (!strcmp(key, "indent_guides")) {
+            bool b;
+            if (parse_bool(val, &b)) c->indent_guides = b;
         } else if (!strcmp(key, "restore_session")) {
             bool b;
             if (parse_bool(val, &b)) c->restore_session = b;
@@ -292,12 +303,15 @@ static void config_save(const Config *c) {
     g_string_append_printf(
         s,
         "theme=%s\nfont=%s\nfont_size=%d\ntab_width=%d\n"
-        "auto_indent=%s\nline_numbers=%s\nrestore_session=%s\n"
+        "auto_indent=%s\nline_numbers=%s\nrelative_line_numbers=%s\n"
+        "indent_guides=%s\nrestore_session=%s\n"
         "header_transparency=%d\nheader_blur=%s\n"
         "sidebar_transparency=%d\nsidebar_blur=%s\n",
         c->theme, c->font, c->font_size, c->tab_width,
         c->auto_indent ? "true" : "false",
         c->line_numbers ? "true" : "false",
+        c->relative_line_numbers ? "true" : "false",
+        c->indent_guides ? "true" : "false",
         c->restore_session ? "true" : "false",
         clamp_transparency(c->header_transparency),
         c->header_blur ? "true" : "false",
@@ -1353,7 +1367,8 @@ static Tab *tab_create(App *app) {
     gtk_box_pack_start(GTK_BOX(t->page), t->editor_widget, TRUE, TRUE, 0);
     ate_editor_configure(t->ed, app->cfg.font, app->cfg.font_size,
                          app->cfg.tab_width, app->cfg.auto_indent,
-                         app->cfg.line_numbers);
+                         app->cfg.line_numbers, app->cfg.relative_line_numbers,
+                         app->cfg.indent_guides);
     ate_editor_set_change_cb(t->ed, on_editor_changed, t);
     gtk_container_add(GTK_CONTAINER(app->stack), t->page);
 
@@ -2394,8 +2409,24 @@ static void on_theme_clicked(GtkButton *b, gpointer data) {
     if (app->ed) ate_editor_focus_text(app->ed);
 }
 
+static void apply_editor_config(App *app) {
+    if (!app) return;
+    for (size_t i = 0; i < app->tab_count; i++) {
+        Tab *t = app->tabs[i];
+        if (!t || !t->ed) continue;
+        ate_editor_configure(t->ed, app->cfg.font, app->cfg.font_size,
+                             app->cfg.tab_width, app->cfg.auto_indent,
+                             app->cfg.line_numbers,
+                             app->cfg.relative_line_numbers,
+                             app->cfg.indent_guides);
+    }
+}
+
 typedef struct {
     App *app;
+    GtkWidget *lncheck;
+    GtkWidget *relcheck;
+    GtkWidget *guidecheck;
     GtkWidget *hscale;
     GtkWidget *hvalue;
     GtkWidget *hcheck;
@@ -2415,6 +2446,12 @@ static void glass_sync(GlassDialog *g) {
     gtk_range_set_value(GTK_RANGE(g->sscale), st);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->scheck),
                                  g->app->cfg.sidebar_blur);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->lncheck),
+                                 g->app->cfg.line_numbers);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->relcheck),
+                                 g->app->cfg.relative_line_numbers);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->guidecheck),
+                                 g->app->cfg.indent_guides);
     char buf[32];
     snprintf(buf, sizeof buf, "%d%%", ht);
     gtk_label_set_text(GTK_LABEL(g->hvalue), buf);
@@ -2434,11 +2471,18 @@ static void glass_apply(GlassDialog *g) {
         (int)(gtk_range_get_value(GTK_RANGE(g->sscale)) + 0.5));
     app->cfg.sidebar_blur =
         gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->scheck));
+    app->cfg.line_numbers =
+        gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->lncheck));
+    app->cfg.relative_line_numbers =
+        gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->relcheck));
+    app->cfg.indent_guides =
+        gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->guidecheck));
     char buf[32];
     snprintf(buf, sizeof buf, "%d%%", app->cfg.header_transparency);
     gtk_label_set_text(GTK_LABEL(g->hvalue), buf);
     snprintf(buf, sizeof buf, "%d%%", app->cfg.sidebar_transparency);
     gtk_label_set_text(GTK_LABEL(g->svalue), buf);
+    apply_editor_config(app);
     apply_theme(app, app->theme);
 }
 
@@ -2481,13 +2525,36 @@ static void panel_glass_dialog(App *app) {
     g.app = app;
     g.syncing = true;
     GtkWidget *d = gtk_dialog_new_with_buttons(
-        "Panel Glass", GTK_WINDOW(app->window),
+        "Settings", GTK_WINDOW(app->window),
         GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
         "Reset glass", 1, "_Close", GTK_RESPONSE_CLOSE, NULL);
     style_dialog(d);
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_container_set_border_width(GTK_CONTAINER(box), 14);
     gtk_widget_set_size_request(box, 430, -1);
+
+    GtkWidget *ehead = gtk_label_new("Editor");
+    gtk_widget_set_halign(ehead, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(box), ehead, FALSE, FALSE, 0);
+    g.lncheck = gtk_check_button_new_with_label("Line numbers");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g.lncheck),
+                                 app->cfg.line_numbers);
+    gtk_widget_set_halign(g.lncheck, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(box), g.lncheck, FALSE, FALSE, 0);
+    g.relcheck = gtk_check_button_new_with_label(
+        "Relative line numbers (current line absolute, like Neovim)");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g.relcheck),
+                                 app->cfg.relative_line_numbers);
+    gtk_widget_set_halign(g.relcheck, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(box), g.relcheck, FALSE, FALSE, 0);
+    g.guidecheck = gtk_check_button_new_with_label(
+        "Indent guide blocks (spaces and tabs; language extensions can style)");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g.guidecheck),
+                                 app->cfg.indent_guides);
+    gtk_widget_set_halign(g.guidecheck, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(box), g.guidecheck, FALSE, FALSE, 0);
+    GtkWidget *esep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_box_pack_start(GTK_BOX(box), esep, FALSE, FALSE, 2);
 
     GtkWidget *hint = gtk_label_new(
         "Transparency and blur apply only to the title bar, the tab strip and "
@@ -2555,6 +2622,9 @@ static void panel_glass_dialog(App *app) {
 
     g_signal_connect(g.hcheck, "toggled", G_CALLBACK(glass_toggle_changed), &g);
     g_signal_connect(g.scheck, "toggled", G_CALLBACK(glass_toggle_changed), &g);
+    g_signal_connect(g.lncheck, "toggled", G_CALLBACK(glass_toggle_changed), &g);
+    g_signal_connect(g.relcheck, "toggled", G_CALLBACK(glass_toggle_changed), &g);
+    g_signal_connect(g.guidecheck, "toggled", G_CALLBACK(glass_toggle_changed), &g);
 
     gtk_container_add(GTK_CONTAINER(gtk_dialog_get_content_area(GTK_DIALOG(d))),
                       box);
@@ -2695,7 +2765,7 @@ static GtkWidget *build_popover(App *app) {
         menu_button(app, box, "Open File on Host", "openhostfile");
     app->menu_host_repo =
         menu_button(app, box, "Open Repository on Host", "openhostrepo");
-    menu_button(app, box, "Panel Glass…", "glass");
+    menu_button(app, box, "Settings…  (Ctrl+,)", "glass");
     menu_button(app, box, "About Lyra", "about");
     GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
@@ -2774,6 +2844,9 @@ static gboolean on_window_key(GtkWidget *w, GdkEventKey *ev, gpointer data) {
         case GDK_KEY_b:
         case GDK_KEY_B:
             toggle_sidebar(app);
+            return TRUE;
+        case GDK_KEY_comma:
+            panel_glass_dialog(app);
             return TRUE;
         case GDK_KEY_q:
         case GDK_KEY_Q:

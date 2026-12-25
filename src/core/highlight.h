@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+struct AteExtension;
+
 typedef enum {
     ATE_TOK_KEYWORD = 0,
     ATE_TOK_TYPE,
@@ -39,6 +41,8 @@ AteLang ate_lang_from_path(const char *path);
 const char *ate_lang_name(AteLang lang);
 /* Single-line comment prefix for the language, or NULL when unknown. */
 const char *ate_lang_line_comment(AteLang lang);
+/* Manifest for a custom extension language, or NULL for built-ins/plain. */
+const struct AteExtension *ate_lang_extension(AteLang lang);
 
 /* Tokenizes one line. in_state holds cross-line block comment state and is
  * updated in place. Returns the number of spans written (at most cap). */

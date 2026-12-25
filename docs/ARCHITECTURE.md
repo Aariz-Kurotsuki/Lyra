@@ -159,7 +159,7 @@ Lyra (binary and node id `atlas-edit`) is split into a display-free core
   header bar with sidebar/new/open/save/quick-open buttons and menu, scrollable
   tab strip, stack of per-tab pages (change banner + editor), two-row
   find/replace bar with live match count, status bar with optional
-  constellation and repository (`owner/repo · branch`) readout, dialogs (Open, Save As, Go to Line, Panel Glass,
+  constellation and repository (`owner/repo · branch`) readout, dialogs (Open, Save As, Go to Line, Settings,
   About, error and per-tab discard confirmation), drag-and-drop of
   `text/uri-list`, and the debounced status writer. The menu popover is
   wrapped in a scrolled window (max 600 px) so its items stay reachable on
@@ -174,8 +174,18 @@ Lyra (binary and node id `atlas-edit`) is split into a display-free core
   repository root, and open it with `xdg-open` via `g_spawn_async` argv.
   Missing repository, remote, host extension, `xdg-open` or invalid URL shows
   a clear error.
-  Config keys are read at start and written by the Panel Glass dialog
-  (`config_save`, atomic via `g_file_set_contents`). `ATLAS_EDIT_GLASS=1`
+  Config keys are read at start and written by the Settings dialog
+  (`config_save`, atomic via `g_file_set_contents`). The Settings dialog
+  holds the editor toggles (`line_numbers`, `relative_line_numbers`,
+  `indent_guides`) above the existing header/sidebar transparency and blur
+  controls; editor toggles call `apply_editor_config` across every open tab.
+  The Cairo editor draws Neovim-style relative line numbers (cursor line
+  absolute, other visible lines `abs(line - cursor_line)`) in the same
+  right-aligned gutter, and draws small indent guide blocks at each leading
+  indentation stop of lines whose leading whitespace contains spaces or tabs.
+  The current language extension can disable guides and override the indent
+  width/color (`indent_guides`, `indent_width`, `indent_guide_color`);
+  otherwise the theme dim color is blended at low alpha. `ATLAS_EDIT_GLASS=1`
   forces the glass path on a non-composited test display and
   `ATLAS_EDIT_DUMP_CSS=path` writes the generated CSS for verification. A fixed array of up to 32 `Tab` records holds each
   editor, its widgets, watch state and change bar; the active tab is always

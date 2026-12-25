@@ -467,6 +467,10 @@ static const AteExtension *custom_from_lang(AteLang lang) {
     return e;
 }
 
+const AteExtension *ate_lang_extension(AteLang lang) {
+    return custom_from_lang(lang);
+}
+
 AteLang ate_lang_from_path(const char *path) {
     if (!path) return ATE_LANG_PLAIN;
     const char *base = strrchr(path, '/');

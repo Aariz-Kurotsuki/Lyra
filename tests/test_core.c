@@ -1114,11 +1114,31 @@ static void test_extensions(void) {
                     "extensions=bx\nline_comment=//\n"
                     "block_start=///\nblock_end=///\nquotes=\"\n"
                     "keywords=letx func cycle if else while each in true none\n"
-                    "types=any int float str bool void list map\n");
+                    "types=any int float str bool void list map\n"
+                    "indent_guides=true\nindent_width=4\n"
+                    "indent_guide_color=#3b4a63\n");
     ate_ext_reset_global();
     AteLang bl = ate_lang_from_path("/tmp/project/main.bx");
     CHECK(bl >= ATE_LANG_CUSTOM_BASE);
     CHECK(!strcmp(ate_lang_name(bl), "BloomX"));
+    const AteExtension *bxe = ate_lang_extension(bl);
+    CHECK(bxe != NULL);
+    CHECK(bxe && bxe->indent_guides);
+    CHECK(bxe && bxe->indent_width == 4);
+    CHECK(bxe && bxe->indent_guide_color &&
+          !strcmp(bxe->indent_guide_color, "#3b4a63"));
+    CHECK(ate_lang_extension(ATE_LANG_C) == NULL);
+    /* Invalid guide values are ignored; disabling guides is honoured. */
+    snprintf(gfile2, sizeof gfile2, "%s/guides.ly", gdir);
+    write_text_file(gfile2,
+                    "format=1\nid=guides\nkind=language\nextensions=gx\n"
+                    "indent_guides=off\nindent_width=99\n"
+                    "indent_guide_color=red\n");
+    ate_ext_reset_global();
+    AteLang gl = ate_lang_from_path("x.gx");
+    const AteExtension *ge = ate_lang_extension(gl);
+    CHECK(ge != NULL && !ge->indent_guides);
+    CHECK(ge && ge->indent_width == 0 && ge->indent_guide_color == NULL);
     state = 0;
     const char *bx1 = "/// multi";
     sn = ate_highlight_line(bl, bx1, strlen(bx1), sp, 64, &state);

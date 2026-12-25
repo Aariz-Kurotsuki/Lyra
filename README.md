@@ -168,19 +168,30 @@ Project, Toggle Sidebar, Close Tab, Save As, Find, Replace, Go to Line, Toggle
 Comment, Duplicate Line, **Open Terminal Here** (starts `atlas-terminal` in the
 file's folder when it is installed), **Open File on Host** / **Open
 Repository on Host** (use the matching git host extension for the active file's
-repository), Panel Glass… and About Lyra. The find bar
+repository), Settings… (Ctrl+,) and About Lyra. The find bar
 shows a live match count; **Replace All** replaces every literal match as one
 undoable edit and never merges with your next typing run.
 
-**Panel Glass…** in the menu sets Header transparency and Sidebar transparency
-(0–80% in 5% steps) and Blur behind header bars / Blur behind side panels for
-the compositor. Only the title bar, the tab strip and the project/search side
-panels take the glass effect; the editor, home page, status bar, find bar,
-menus and dialogs stay solid. On a compositing window manager the window
-background becomes transparent and those panels turn translucent, and the
-compositor blurs behind them when it supports
-`_KDE_NET_WM_BLUR_BEHIND_REGION`. Without a compositor the panels fall back to
-opaque. Closing the dialog saves the settings to the config file.
+**Settings…** (Ctrl+,) is a floating settings window with two sections:
+
+- **Editor** — Line numbers, Relative line numbers (the cursor line shows its
+  absolute number and every other visible line shows its distance from the
+  cursor, Neovim-style), and Indent guide blocks (small colored blocks at each
+  leading space/tab indentation stop). Toggles apply immediately to every open
+  tab.
+- **Panels** — Header transparency and Sidebar transparency (0–80% in 5%
+  steps) and Blur behind header bars / Blur behind side panels for the
+  compositor. Only the title bar, the tab strip and the project/search side
+  panels take the glass effect; the editor, home page, status bar, find bar,
+  menus and dialogs stay solid. On a compositing window manager the window
+  background becomes transparent and those panels turn translucent, and the
+  compositor blurs behind them when it supports
+  `_KDE_NET_WM_BLUR_BEHIND_REGION`. Without a compositor the panels fall back to
+  opaque.
+
+Closing the window saves all settings to the config file. Language extensions
+can also enable/disable indent guide blocks for their language and choose the
+guide width and color (see [docs/EXTENSIONS.md](docs/EXTENSIONS.md)).
 
 ## Extensions
 
@@ -245,6 +256,8 @@ font_size=12
 tab_width=4
 auto_indent=true
 line_numbers=true
+relative_line_numbers=true
+indent_guides=true
 restore_session=true
 header_transparency=0
 header_blur=false
@@ -258,8 +271,10 @@ sidebar_blur=false
 `restore_session=false` disables remembering tabs, project and sidebar state.
 `header_transparency` and `sidebar_transparency` accept 0–80 (a trailing `%`
 is accepted; values are clamped); `header_blur` and `sidebar_blur` request
-compositor blur behind those panels. All four are editable from **Panel
-Glass…** in the menu, which writes the config file when the dialog closes;
+compositor blur behind those panels. `relative_line_numbers` and
+`indent_guides` toggle the Neovim-style relative gutter and indentation guide
+blocks. All of these are editable from **Settings…** (Ctrl+,) in the menu,
+which applies changes live and writes the config file when the dialog closes;
 without a compositing window manager the panels stay opaque.
 
 ## Integration
