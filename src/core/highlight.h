@@ -24,7 +24,9 @@ typedef enum {
     ATE_LANG_JS,
     ATE_LANG_JSON,
     ATE_LANG_MARKDOWN,
-    ATE_LANG_SH
+    ATE_LANG_SH,
+    /* Extension languages use ATE_LANG_CUSTOM_BASE + registry index. */
+    ATE_LANG_CUSTOM_BASE = 100
 } AteLang;
 
 typedef struct {
@@ -35,6 +37,8 @@ typedef struct {
 
 AteLang ate_lang_from_path(const char *path);
 const char *ate_lang_name(AteLang lang);
+/* Single-line comment prefix for the language, or NULL when unknown. */
+const char *ate_lang_line_comment(AteLang lang);
 
 /* Tokenizes one line. in_state holds cross-line block comment state and is
  * updated in place. Returns the number of spans written (at most cap). */

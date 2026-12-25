@@ -1,5 +1,7 @@
 #include "core/buffer.h"
+#include "core/extension.h"
 #include "core/fileio.h"
+#include "core/gitrepo.h"
 #include "core/highlight.h"
 #include "core/json.h"
 #include "core/mesh.h"
@@ -8,6 +10,7 @@
 #include "core/search.h"
 #include "core/status.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -369,6 +372,28 @@ static void write_text_file(const char *path, const char *data) {
     if (f) {
         fputs(data, f);
         fclose(f);
+    }
+}
+
+static void remove_tree(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path);
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+                    continue;
+                char child[1024];
+                snprintf(child, sizeof child, "%s/%s", path, de->d_name);
+                remove_tree(child);
+            }
+            closedir(d);
+        }
+        rmdir(path);
+    } else {
+        unlink(path);
     }
 }
 
@@ -938,6 +963,264 @@ static void test_session(void) {
     rmdir(dir);
 }
 
+static void test_extensions(void) {
+    char tmpl[] = "/tmp/atlas-edit-ext-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+    if (!dir) return;
+    char rust[512], bad[512], host[512], note[512], gdir[512];
+    snprintf(rust, sizeof rust, "%s/rust.ate", dir);
+    snprintf(bad, sizeof bad, "%s/bad.ate", dir);
+    snprintf(host, sizeof host, "%s/github.ate", dir);
+    snprintf(note, sizeof note, "%s/notes.txt", dir);
+    char gfile2[600];
+    write_text_file(rust,
+                    "format=1\n"
+                    "id=Rust\nname=Rust\nkind=language\n"
+                    "extensions=.rs, RS\nfilenames=Makefile\n"
+                    "line_comment=//\nblock_start=/*\nblock_end=*/\n"
+                    "quotes=\"'\n"
+                    "keywords=fn let mut if else return\n"
+                    "types=u32 bool String\n");
+    write_text_file(host,
+                    "format=1\nid=github\nname=GitHub\nkind=host\n"
+                    "hosts=github.com,www.github.com\n"
+                    "repo_url=https://{host}/{owner}/{repo}\n"
+                    "file_url=https://{host}/{owner}/{repo}/blob/{branch}/{path}#L{line}\n");
+    write_text_file(note, "ignored\n");
+
+    AteExtensionRegistry reg;
+    ate_ext_registry_init(&reg);
+    char err[160] = "";
+    CHECK(ate_ext_load_file(&reg, rust, err, sizeof err));
+    CHECK(reg.count == 1);
+    const AteExtension *e = ate_ext_at(&reg, 0);
+    CHECK(e && e->kind == ATE_EXT_LANGUAGE);
+    CHECK(e && !strcmp(e->id, "rust") && !strcmp(e->name, "Rust"));
+    CHECK(e && ate_ext_has_token(e->extensions, "rs"));
+    CHECK(e && ate_ext_has_token(e->extensions, "RS"));
+    CHECK(e && !ate_ext_has_token(e->extensions, "py"));
+    CHECK(ate_ext_find_id(&reg, "RUST") == e);
+
+    write_text_file(bad, "id=bad\nname=Bad\n");
+    CHECK(!ate_ext_load_file(&reg, bad, err, sizeof err));
+    write_text_file(bad, "format=2\nid=bad\nkind=language\nextensions=x\n");
+    CHECK(!ate_ext_load_file(&reg, bad, err, sizeof err));
+    write_text_file(bad, "id=bad\nkind=language\n");
+    CHECK(!ate_ext_load_file(&reg, bad, err, sizeof err));
+    write_text_file(bad, "id=bad id\nkind=language\nextensions=x\n");
+    CHECK(!ate_ext_load_file(&reg, bad, err, sizeof err));
+    write_text_file(bad,
+                    "id=bad\nkind=language\nextensions=x\nblock_start=/*\n");
+    CHECK(!ate_ext_load_file(&reg, bad, err, sizeof err));
+    write_text_file(bad, "id=bad\nkind=host\nhosts=x.com\n");
+    CHECK(!ate_ext_load_file(&reg, bad, err, sizeof err));
+    CHECK(reg.count == 1);
+
+    CHECK(ate_ext_load_file(&reg, host, err, sizeof err));
+    CHECK(reg.count == 2);
+    const AteExtension *h = ate_ext_find_host(&reg, "GitHub.com");
+    CHECK(h && h->kind == ATE_EXT_HOST && !strcmp(h->id, "github"));
+    CHECK(ate_ext_find_host(&reg, "gitlab.com") == NULL);
+
+    /* Same id overrides the earlier entry instead of duplicating it. */
+    write_text_file(host,
+                    "format=1\nid=github\nname=GH\nkind=host\n"
+                    "hosts=github.com,gitlab.com\n"
+                    "repo_url=https://{host}/{owner}/{repo}\n"
+                    "file_url=https://{host}/{owner}/{repo}/x/{path}\n");
+    CHECK(ate_ext_load_file(&reg, host, err, sizeof err));
+    CHECK(reg.count == 2);
+    CHECK(ate_ext_find_host(&reg, "gitlab.com") != NULL);
+    CHECK(ate_ext_find_host(&reg, "gitlab.com")->name[0] == 'G');
+    ate_ext_registry_free(&reg);
+
+    /* Directory load skips malformed manifests and non-.ate files. */
+    write_text_file(bad, "id=broken\nkind=nope\n");
+    AteExtensionRegistry reg2;
+    ate_ext_registry_init(&reg2);
+    CHECK(ate_ext_load_dir(&reg2, dir) == 2);
+    CHECK(reg2.count == 2);
+    ate_ext_registry_free(&reg2);
+
+    /* URL template expansion and percent-encoding. */
+    char *u = ate_ext_expand_url(
+        "https://{host}/{owner}/{repo}/blob/{branch}/{path}#L{line}",
+        "github.com", "alice", "demo", "main", "src/a b.c", 42);
+    CHECK(u && !strcmp(u,
+                       "https://github.com/alice/demo/blob/main/src/a%20b.c#L42"));
+    free(u);
+    u = ate_ext_expand_url("https://{host}/{owner}/{repo}", "x", "g/sub", "r",
+                           "", "", 0);
+    CHECK(u && !strcmp(u, "https://x/g/sub/r"));
+    free(u);
+    CHECK(ate_ext_expand_url("https://x/{unknown}", "h", "o", "r", "", "", 0) ==
+          NULL);
+
+    /* Global registry drives the highlighter and comment prefix. */
+    snprintf(gdir, sizeof gdir, "%s/global", dir);
+    CHECK(mkdir(gdir, 0700) == 0);
+    snprintf(gfile2, sizeof gfile2, "%s/rust.ate", gdir);
+    write_text_file(gfile2,
+                    "format=1\nid=rust\nname=Rust\nkind=language\n"
+                    "extensions=rs\nfilenames=Makefile\n"
+                    "line_comment=//\nblock_start=/*\nblock_end=*/\n"
+                    "quotes=\"'\n"
+                    "keywords=fn let mut return\n"
+                    "types=u32 bool String\n");
+    setenv("ATLAS_EDIT_EXTENSIONS", gdir, 1);
+    ate_ext_reset_global();
+    AteLang rl = ate_lang_from_path("/tmp/project/main.RS");
+    CHECK(rl >= ATE_LANG_CUSTOM_BASE);
+    CHECK(!strcmp(ate_lang_name(rl), "Rust"));
+    CHECK(ate_lang_from_path("Makefile") == rl);
+    CHECK(ate_lang_from_path("main.c") == ATE_LANG_C);
+    CHECK(ate_lang_from_path("noext") == ATE_LANG_PLAIN);
+    CHECK(!strcmp(ate_lang_line_comment(rl), "//"));
+    CHECK(!strcmp(ate_lang_line_comment(ATE_LANG_PYTHON), "#"));
+    CHECK(ate_lang_line_comment(ATE_LANG_PLAIN) == NULL);
+    AteSpan sp[64];
+    int state = 0;
+    const char *ln = "fn main() let mut x = \"hi\"; // note";
+    size_t sn = ate_highlight_line(rl, ln, strlen(ln), sp, 64, &state);
+    CHECK(sn > 0);
+    CHECK(count_spans(sp, sn, ATE_TOK_KEYWORD) == 3);
+    CHECK(count_spans(sp, sn, ATE_TOK_STRING) == 1);
+    CHECK(count_spans(sp, sn, ATE_TOK_COMMENT) == 1);
+    state = 0;
+    const char *blk1 = "/* start";
+    sn = ate_highlight_line(rl, blk1, strlen(blk1), sp, 64, &state);
+    CHECK(state == 1 && count_spans(sp, sn, ATE_TOK_COMMENT) == 1);
+    const char *blk2 = "still */ fn x";
+    sn = ate_highlight_line(rl, blk2, strlen(blk2), sp, 64, &state);
+    CHECK(state == 0 && count_spans(sp, sn, ATE_TOK_COMMENT) == 1);
+    CHECK(count_spans(sp, sn, ATE_TOK_KEYWORD) == 1);
+    state = 0;
+    const char *num = "let n = 42;";
+    sn = ate_highlight_line(rl, num, strlen(num), sp, 64, &state);
+    CHECK(count_spans(sp, sn, ATE_TOK_NUMBER) == 1);
+    CHECK(count_spans(sp, sn, ATE_TOK_PUNCT) == 1);
+    ate_ext_reset_global();
+    unsetenv("ATLAS_EDIT_EXTENSIONS");
+
+    remove_tree(dir);
+}
+
+static void test_git(void) {
+    char tmpl[] = "/tmp/atlas-edit-git-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+    if (!dir) return;
+    char repo[512], meta[512], src[512], file[512], cfg[512], head[512];
+    snprintf(repo, sizeof repo, "%s/repo", dir);
+    snprintf(meta, sizeof meta, "%s/repo/.git", dir);
+    snprintf(src, sizeof src, "%s/repo/src", dir);
+    snprintf(file, sizeof file, "%s/repo/src/a b.c", dir);
+    snprintf(cfg, sizeof cfg, "%s/repo/.git/config", dir);
+    snprintf(head, sizeof head, "%s/repo/.git/HEAD", dir);
+    CHECK(mkdir(repo, 0700) == 0);
+    CHECK(mkdir(meta, 0700) == 0);
+    CHECK(mkdir(src, 0700) == 0);
+    write_text_file(file, "int x;\n");
+    write_text_file(cfg,
+                    "[core]\n\trepositoryformatversion = 0\n"
+                    "[remote \"upstream\"]\n"
+                    "\turl = https://example.com/up/stream.git\n"
+                    "[remote \"origin\"]\n"
+                    "\turl = git@github.com:alice/demo.git\n");
+    write_text_file(head, "ref: refs/heads/feature/x\n");
+
+    AteGitRepo r;
+    CHECK(ate_git_repo_lookup(file, &r));
+    CHECK(!strcmp(r.host, "github.com"));
+    CHECK(!strcmp(r.owner, "alice"));
+    CHECK(!strcmp(r.repo, "demo"));
+    CHECK(!strcmp(r.branch, "feature/x"));
+    CHECK(!strcmp(r.remote_url, "git@github.com:alice/demo.git"));
+    CHECK(strstr(r.root, "/repo") != NULL);
+    char rel[256] = "";
+    CHECK(ate_git_file_rel(&r, file, rel, sizeof rel));
+    CHECK(!strcmp(rel, "src/a b.c"));
+    char outside[512];
+    snprintf(outside, sizeof outside, "%s/outside.txt", dir);
+    write_text_file(outside, "x");
+    CHECK(!ate_git_file_rel(&r, outside, rel, sizeof rel));
+
+    AteGitRepo rd;
+    CHECK(ate_git_repo_lookup(repo, &rd));
+    CHECK(!strcmp(rd.repo, "demo"));
+
+    /* Detached HEAD falls back to the commit id. */
+    write_text_file(head, "0123456789abcdef0123456789abcdef01234567\n");
+    CHECK(ate_git_repo_lookup(file, &r));
+    CHECK(!strcmp(r.branch, "0123456789abcdef0123456789abcdef01234567"));
+
+    /* Linked worktree: .git file + commondir config lookup. */
+    char wt[512], wtgitfile[512], store[512], gwork[512], wtmeta[512];
+    char storecfg[512], storehead[512], commondir[512], wtfile[512];
+    snprintf(wt, sizeof wt, "%s/wt", dir);
+    snprintf(wtgitfile, sizeof wtgitfile, "%s/wt/.git", dir);
+    snprintf(store, sizeof store, "%s/store.git", dir);
+    snprintf(gwork, sizeof gwork, "%s/store.git/worktrees", dir);
+    snprintf(wtmeta, sizeof wtmeta, "%s/store.git/worktrees/wt", dir);
+    snprintf(storecfg, sizeof storecfg, "%s/store.git/config", dir);
+    snprintf(storehead, sizeof storehead, "%s/store.git/worktrees/wt/HEAD", dir);
+    snprintf(commondir, sizeof commondir, "%s/store.git/worktrees/wt/commondir",
+             dir);
+    snprintf(wtfile, sizeof wtfile, "%s/wt/src/w.c", dir);
+    CHECK(mkdir(wt, 0700) == 0);
+    CHECK(mkdir(store, 0700) == 0);
+    CHECK(mkdir(gwork, 0700) == 0);
+    CHECK(mkdir(wtmeta, 0700) == 0);
+    char wtg[512];
+    snprintf(wtg, sizeof wtg, "%s/wt/src", dir);
+    CHECK(mkdir(wtg, 0700) == 0);
+    write_text_file(wtfile, "int y;\n");
+    char gline[600];
+    snprintf(gline, sizeof gline, "gitdir: %s\n", wtmeta);
+    write_text_file(wtgitfile, gline);
+    write_text_file(commondir, "../..\n");
+    write_text_file(storecfg,
+                    "[remote \"origin\"]\n"
+                    "\turl = https://gitlab.com/group/sub/proj.git\n");
+    write_text_file(storehead, "ref: refs/heads/main\n");
+    AteGitRepo rw;
+    CHECK(ate_git_repo_lookup(wtfile, &rw));
+    CHECK(!strcmp(rw.host, "gitlab.com"));
+    CHECK(!strcmp(rw.owner, "group/sub"));
+    CHECK(!strcmp(rw.repo, "proj"));
+    CHECK(!strcmp(rw.branch, "main"));
+    CHECK(strstr(rw.root, "/wt") != NULL);
+
+    /* Remote URL parsing forms. */
+    char h[128], o[256], rp[128];
+    CHECK(ate_git_parse_remote("https://github.com/owner/repo.git", h,
+                               sizeof h, o, sizeof o, rp, sizeof rp));
+    CHECK(!strcmp(h, "github.com") && !strcmp(o, "owner") &&
+          !strcmp(rp, "repo"));
+    CHECK(ate_git_parse_remote("https://user:pass@gitlab.com/group/sub/proj.git",
+                               h, sizeof h, o, sizeof o, rp, sizeof rp));
+    CHECK(!strcmp(h, "gitlab.com") && !strcmp(o, "group/sub") &&
+          !strcmp(rp, "proj"));
+    CHECK(ate_git_parse_remote("ssh://git@example.org:2222/team/tool", h,
+                               sizeof h, o, sizeof o, rp, sizeof rp));
+    CHECK(!strcmp(h, "example.org") && !strcmp(o, "team") &&
+          !strcmp(rp, "tool"));
+    CHECK(ate_git_parse_remote("git@github.com:alice/demo.git/", h, sizeof h,
+                               o, sizeof o, rp, sizeof rp));
+    CHECK(!strcmp(h, "github.com") && !strcmp(o, "alice") &&
+          !strcmp(rp, "demo"));
+    CHECK(!ate_git_parse_remote("not a url", h, sizeof h, o, sizeof o, rp,
+                                sizeof rp));
+    CHECK(!ate_git_parse_remote("", h, sizeof h, o, sizeof o, rp, sizeof rp));
+
+    /* Not a repository. */
+    AteGitRepo rn;
+    CHECK(!ate_git_repo_lookup(outside, &rn));
+
+    remove_tree(dir);
+}
+
 int main(void) {
     test_buffer_editing();
     test_utf8();
@@ -949,6 +1232,8 @@ int main(void) {
     test_json();
     test_project();
     test_session();
+    test_git();
+    test_extensions();
     printf("atlas-edit core tests: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

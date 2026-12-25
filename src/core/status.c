@@ -12,7 +12,7 @@
 #include <unistd.h>
 
 #ifndef ATE_VERSION
-#define ATE_VERSION "0.5.0"
+#define ATE_VERSION "0.6.0"
 #endif
 
 static char *dup_str(const char *s) {

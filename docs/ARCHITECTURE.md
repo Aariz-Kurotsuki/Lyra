@@ -25,9 +25,38 @@ Lyra (binary and node id `atlas-edit`) is split into a display-free core
   directory, `fsync`s it and renames it over the target. Errors are reported
   with the path and `strerror`.
 - **`highlight.c` / `highlight.h`** — small line tokenizers for C, Python,
-  JavaScript, JSON, Markdown and Shell, selected from the file extension.
-  Each line returns spans (byte ranges + token kind) and a carry-over state
-  for multi-line block comments. No regex library.
+  JavaScript, JSON, Markdown and Shell, plus a generic tokenizer driven by
+  custom language extensions (keywords, types, strings, comments, numbers,
+  punctuation). Custom languages match exact basenames and extensions before
+  built-ins and carry custom ids as registry indexes from
+  `ATE_LANG_CUSTOM_BASE`; `ate_lang_line_comment` supplies the comment
+  prefix. Each line returns spans (byte ranges + token kind) and a carry-over
+  state for multi-line block comments. No regex library.
+- **`extension.c` / `extension.h`** — declarative `.ate` manifest registry
+  (no code execution). Line-based `key=value` parsing requires `format=1`,
+  validates `kind` (`language`/`host`) and an id of
+  `[A-Za-z0-9_-]{1,31}`, strips one matching quote pair, normalizes
+  extension lists and replaces duplicate ids. `kind=language` fields:
+  `extensions`, `filenames`, `line_comment`, paired
+  `block_start`/`block_end`, `quotes`, `keywords`, `types`.
+  `kind=host` fields: `hosts` (comma/space tokens, case-insensitive),
+  `repo_url`, `file_url`; URL templates expand `{host}`, `{owner}`,
+  `{repo}`, `{branch}`, `{path}`, `{line}` with percent-encoding and
+  reject unknown placeholders. Files are capped at 32 KiB, directories load
+  sorted `*.ate` files (max 256, max 64 loaded). Search order:
+  `ATLAS_EDIT_EXTENSIONS` (colon-separated) or XDG system data dirs then
+  user config/data dirs under `atlas-edit/extensions` so user files override
+  by id. A lazy global registry feeds the highlighter and UI.
+- **`gitrepo.c` / `gitrepo.h`** — shell-free, bounded git metadata reader
+  used for the status-bar repository label and host links. Walks up from a
+  path to a `.git` directory or `gitdir:` file (linked worktrees/submodules,
+  following `commondir`), parses only `remote` url and `HEAD` (branch or
+  detached commit) from `.git/config` and `.git/HEAD`, preferring
+  `origin`. Parses https/ssh/git/scp-style remotes, strips credentials,
+  ports, `.git` and trailing slashes, and keeps nested GitLab group paths in
+  `owner`. `ate_git_file_rel` yields the path relative to the worktree root
+  (rejecting files outside it). Missing, malformed or oversized metadata fails
+  closed.
 - **`search.c` / `search.h`** — line-aware literal search: `ate_search_count`
   counts non-overlapping matches and `ate_search_replace_all` rebuilds the
   whole buffer in memory and commits it as one undo record (marked
@@ -129,14 +158,21 @@ Lyra (binary and node id `atlas-edit`) is split into a display-free core
   header bar with sidebar/new/open/save/quick-open buttons and menu, scrollable
   tab strip, stack of per-tab pages (change banner + editor), two-row
   find/replace bar with live match count, status bar with optional
-  constellation readout, dialogs (Open, Save As, Go to Line, Panel Glass,
+  constellation and repository (`owner/repo · branch`) readout, dialogs (Open, Save As, Go to Line, Panel Glass,
   About, error and per-tab discard confirmation), drag-and-drop of
   `text/uri-list`, and the debounced status writer. The menu popover is
   wrapped in a scrolled window (max 600 px) so its items stay reachable on
   short screens. The window requests an RGBA visual when the screen is
   composited, publishes `_KDE_NET_WM_BLUR_BEHIND_REGION` rectangles for the
   header bar, tab strip and visible side panels when their blur prefs are on,
-  and updates them on size changes and panel reveal/hide notifications.
+  and updates them on size changes and panel reveal/hide notifications. Git
+  metadata for the active tab is cached by path (no re-read on keystrokes);
+  switching path, saving as, or switching tabs refreshes it. Host menu items
+  relabel to the matched host extension name, build a URL only from validated
+  templates, refuse non-http(s) results, require the file to be inside the
+  repository root, and open it with `xdg-open` via `g_spawn_async` argv.
+  Missing repository, remote, host extension, `xdg-open` or invalid URL shows
+  a clear error.
   Config keys are read at start and written by the Panel Glass dialog
   (`config_save`, atomic via `g_file_set_contents`). `ATLAS_EDIT_GLASS=1`
   forces the glass path on a non-composited test display and
@@ -188,6 +224,13 @@ Lyra (binary and node id `atlas-edit`) is split into a display-free core
   unmodified. Modified buffers require explicit confirmation before reload,
   invalid UTF-8 on disk is skipped with a banner, and own atomic saves are
   filtered by the disk stamp.
+- Extensions are untrusted, declarative input only: size/count caps, strict
+  id/kind/format validation, quote stripping, no code loading, no network
+  access, unknown keys/malformed files skipped, and overrides by id from user
+  directories. Host URL templates cannot trigger anything unless the user
+  invokes the menu action; only http(s) URLs are handed to `xdg-open`.
+- Git metadata reads are bounded to regular files within the discovered
+  `.git` location; no git binary, no subprocess, no network.
 - No network access, telemetry, background daemons or polling of other
   processes.
 
@@ -201,5 +244,7 @@ undo), JSON field extraction and malformed-input cases, bounded file reads,
 project directory listing (sorting, hidden/binary/ignored skipping, symlink
 handling), incremental scan caps and project-search hits/columns/previews,
 session v1/v2 save/load validation and rejection paths, constellation mesh
-parsing with malformed/dead-pid/present:false cases, and the status
-writer/reader. `make test` runs 344 checks without a display.
+parsing with malformed/dead-pid/present:false cases, the status
+writer/reader, extension parsing/caps/override/highlighting/URL templates, and
+git repository/worktree/remote parsing and relative-path checks.
+`make test` runs 431 checks without a display.

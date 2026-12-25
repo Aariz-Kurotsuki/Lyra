@@ -1,5 +1,8 @@
 #include "core/highlight.h"
 
+#include "core/extension.h"
+
+#include <ctype.h>
 #include <string.h>
 
 static const char *const kw_c[] = {
@@ -433,21 +436,61 @@ static void scan_markdown(Sink *s) {
     }
 }
 
+static bool list_has_exact(const char *list, const char *s) {
+    if (!list || !s || !s[0]) return false;
+    size_t sl = strlen(s);
+    const char *p = list;
+    while (*p) {
+        while (*p && (is_space((unsigned char)*p) || *p == ',')) p++;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && !is_space((unsigned char)*p) && *p != ',') p++;
+        size_t n = (size_t)(p - start);
+        if (n == sl && memcmp(start, s, n) == 0) return true;
+    }
+    return false;
+}
+
+static bool custom_matches(const AteExtension *e, const char *base,
+                           const char *ext) {
+    if (!e || e->kind != ATE_EXT_LANGUAGE) return false;
+    if (list_has_exact(e->filenames, base)) return true;
+    if (ext && ext[0] && ate_ext_has_token(e->extensions, ext)) return true;
+    return false;
+}
+
+static const AteExtension *custom_from_lang(AteLang lang) {
+    if (lang < ATE_LANG_CUSTOM_BASE) return NULL;
+    size_t idx = (size_t)(lang - ATE_LANG_CUSTOM_BASE);
+    const AteExtension *e = ate_ext_at(ate_ext_global(), idx);
+    if (!e || e->kind != ATE_EXT_LANGUAGE) return NULL;
+    return e;
+}
+
 AteLang ate_lang_from_path(const char *path) {
     if (!path) return ATE_LANG_PLAIN;
     const char *base = strrchr(path, '/');
     base = base ? base + 1 : path;
     const char *dot = strrchr(base, '.');
-    if (!dot || !dot[1]) return ATE_LANG_PLAIN;
     char ext[16];
-    size_t n = strlen(dot + 1);
-    if (n >= sizeof ext) return ATE_LANG_PLAIN;
-    for (size_t i = 0; i < n; i++) {
-        char c = dot[1 + i];
-        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-        ext[i] = c;
+    ext[0] = '\0';
+    if (dot && dot[1]) {
+        size_t n = strlen(dot + 1);
+        if (n < sizeof ext) {
+            for (size_t i = 0; i < n; i++) {
+                char c = dot[1 + i];
+                if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+                ext[i] = c;
+            }
+            ext[n] = '\0';
+        }
     }
-    ext[n] = '\0';
+    const AteExtensionRegistry *reg = ate_ext_global();
+    for (size_t i = 0; reg && i < reg->count; i++) {
+        if (custom_matches(&reg->items[i], base, ext))
+            return (AteLang)(ATE_LANG_CUSTOM_BASE + (int)i);
+    }
+    if (!ext[0]) return ATE_LANG_PLAIN;
     if (!strcmp(ext, "c") || !strcmp(ext, "h") || !strcmp(ext, "cc") ||
         !strcmp(ext, "cpp") || !strcmp(ext, "hpp"))
         return ATE_LANG_C;
@@ -463,6 +506,10 @@ AteLang ate_lang_from_path(const char *path) {
 }
 
 const char *ate_lang_name(AteLang lang) {
+    if (lang >= ATE_LANG_CUSTOM_BASE) {
+        const AteExtension *e = custom_from_lang(lang);
+        return (e && e->name && e->name[0]) ? e->name : "Plain";
+    }
     switch (lang) {
     case ATE_LANG_C: return "C";
     case ATE_LANG_PYTHON: return "Python";
@@ -474,12 +521,140 @@ const char *ate_lang_name(AteLang lang) {
     }
 }
 
+const char *ate_lang_line_comment(AteLang lang) {
+    if (lang >= ATE_LANG_CUSTOM_BASE) {
+        const AteExtension *e = custom_from_lang(lang);
+        return (e && e->line_comment && e->line_comment[0]) ? e->line_comment
+                                                            : NULL;
+    }
+    switch (lang) {
+    case ATE_LANG_C:
+    case ATE_LANG_JS:
+    case ATE_LANG_JSON:
+        return "//";
+    case ATE_LANG_PYTHON:
+    case ATE_LANG_SH:
+        return "#";
+    case ATE_LANG_MARKDOWN:
+        return "<!--";
+    default:
+        return NULL;
+    }
+}
+
+static bool tok_at(const char *line, size_t len, size_t i, const char *tok) {
+    if (!tok || !tok[0]) return false;
+    size_t n = strlen(tok);
+    return i + n <= len && memcmp(line + i, tok, n) == 0;
+}
+
+static size_t tok_find(const char *line, size_t len, size_t from,
+                       const char *tok) {
+    if (!tok || !tok[0]) return len;
+    size_t n = strlen(tok);
+    for (size_t k = from; k + n <= len; k++) {
+        if (memcmp(line + k, tok, n) == 0) return k;
+    }
+    return len;
+}
+
+static bool token_has(const char *list, const char *s, size_t n) {
+    if (!list || n == 0) return false;
+    const char *p = list;
+    while (*p) {
+        while (*p && (*p == ' ' || *p == '\t' || *p == ',')) p++;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != ',') p++;
+        size_t l = (size_t)(p - start);
+        if (l == n && memcmp(start, s, n) == 0) return true;
+    }
+    return false;
+}
+
+static void scan_custom(Sink *s, const AteExtension *e, int *state) {
+    const char *line = s->s;
+    size_t len = s->len;
+    const char *lcomment = e->line_comment;
+    const char *bstart = e->block_start;
+    const char *bend = e->block_end;
+    bool has_block = bstart && bstart[0] && bend && bend[0];
+    const char *quotes = (e->quotes && e->quotes[0]) ? e->quotes : "\"'";
+    size_t i = 0;
+    if (*state == 1 && has_block) {
+        size_t found = tok_find(line, len, 0, bend);
+        if (found == len) {
+            emit(s, 0, len, ATE_TOK_COMMENT);
+            return;
+        }
+        emit(s, 0, found + strlen(bend), ATE_TOK_COMMENT);
+        *state = 0;
+        i = found + strlen(bend);
+    } else if (*state == 1) {
+        *state = 0;
+    }
+    while (i < len) {
+        unsigned char c = (unsigned char)line[i];
+        if (is_space(c)) {
+            i++;
+            continue;
+        }
+        if (lcomment && lcomment[0] && tok_at(line, len, i, lcomment)) {
+            emit(s, i, len, ATE_TOK_COMMENT);
+            break;
+        }
+        if (has_block && tok_at(line, len, i, bstart)) {
+            size_t from = i + strlen(bstart);
+            size_t found = tok_find(line, len, from, bend);
+            if (found == len) {
+                emit(s, i, len, ATE_TOK_COMMENT);
+                *state = 1;
+                break;
+            }
+            emit(s, i, found + strlen(bend), ATE_TOK_COMMENT);
+            i = found + strlen(bend);
+            continue;
+        }
+        if (c && strchr(quotes, (int)c)) {
+            size_t end = scan_quoted(line, len, i, (char)c, c == '`');
+            emit(s, i, end, ATE_TOK_STRING);
+            i = end;
+            continue;
+        }
+        if (is_digit(c)) {
+            size_t end = scan_number(line, len, i);
+            emit(s, i, end, ATE_TOK_NUMBER);
+            i = end;
+            continue;
+        }
+        if (is_alpha(c)) {
+            size_t end = word_end(line, len, i);
+            if (token_has(e->keywords, line + i, end - i))
+                emit(s, i, end, ATE_TOK_KEYWORD);
+            else if (token_has(e->types, line + i, end - i))
+                emit(s, i, end, ATE_TOK_TYPE);
+            i = end;
+            continue;
+        }
+        if (c == '{' || c == '}' || c == '(' || c == ')' || c == '[' ||
+            c == ']' || c == ';' || c == ',' || c == ':' || c == '.') {
+            emit(s, i, i + 1, ATE_TOK_PUNCT);
+        }
+        i++;
+    }
+}
+
 size_t ate_highlight_line(AteLang lang, const char *line, size_t len,
                           AteSpan *out, size_t cap, int *in_state) {
     int dummy = 0;
     if (!in_state) in_state = &dummy;
     Sink s = {line ? line : "", len, out, cap, 0};
     if (!line) return 0;
+    if (lang >= ATE_LANG_CUSTOM_BASE) {
+        const AteExtension *e = custom_from_lang(lang);
+        if (e) scan_custom(&s, e, in_state);
+        return s.count;
+    }
     switch (lang) {
     case ATE_LANG_C:
         scan_clike(&s, false, in_state);

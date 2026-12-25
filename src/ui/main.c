@@ -10,7 +10,9 @@
 #include <X11/Xatom.h>
 #endif
 
+#include "core/extension.h"
 #include "core/fileio.h"
+#include "core/gitrepo.h"
 #include "core/mesh.h"
 #include "core/session.h"
 #include "core/status.h"
@@ -19,7 +21,7 @@
 #include "ui/theme.h"
 
 #ifndef ATE_VERSION
-#define ATE_VERSION "0.5.0"
+#define ATE_VERSION "0.6.0"
 #endif
 
 #define ATE_MAX_TABS ATE_SESSION_MAX_TABS
@@ -80,6 +82,15 @@ struct App {
     GtkWidget *status_pos;
     GtkWidget *status_dirty;
     GtkWidget *status_mesh;
+    GtkWidget *status_repo;
+    GtkWidget *menu_host_file;
+    GtkWidget *menu_host_repo;
+    AteGitRepo repo;
+    bool repo_ok;
+    const AteExtension *repo_host;
+    char repo_path[1024];
+    char repo_label_text[512];
+    char host_menu_id[ATE_EXT_ID_LEN];
     GtkWidget *tabbar_scroll;
     GtkWidget *tabbox;
     GtkWidget *stack;
@@ -626,6 +637,85 @@ static void update_tab_label(App *app, Tab *t) {
     gtk_widget_set_tooltip_text(t->tab_btn, (p && p[0]) ? p : "Unsaved document");
 }
 
+/* Cached git metadata for the active tab's path: avoids re-reading .git on
+ * every keystroke while still picking up Save As or tab switches. */
+static void repo_refresh(App *app) {
+    const char *path = app->ed ? ate_editor_path(app->ed) : NULL;
+    if (!path || !path[0]) {
+        app->repo_path[0] = '\0';
+        app->repo_ok = false;
+        app->repo_host = NULL;
+        memset(&app->repo, 0, sizeof app->repo);
+        return;
+    }
+    if (app->repo_path[0] && !strcmp(app->repo_path, path)) return;
+    size_t n = strlen(path);
+    if (n >= sizeof app->repo_path) {
+        app->repo_path[0] = '\0';
+        app->repo_ok = false;
+        app->repo_host = NULL;
+        return;
+    }
+    memcpy(app->repo_path, path, n + 1);
+    memset(&app->repo, 0, sizeof app->repo);
+    app->repo_ok = ate_git_repo_lookup(path, &app->repo);
+    app->repo_host = app->repo_ok
+                         ? ate_ext_find_host(ate_ext_global(), app->repo.host)
+                         : NULL;
+}
+
+static void update_host_menu(App *app) {
+    const char *name = app->repo_host ? app->repo_host->name : NULL;
+    char want[ATE_EXT_ID_LEN];
+    snprintf(want, sizeof want, "%s", name ? name : "");
+    if (!strcmp(want, app->host_menu_id)) return;
+    memcpy(app->host_menu_id, want, sizeof want);
+    char *file_label = name ? g_strdup_printf("Open File on %s", name)
+                            : g_strdup("Open File on Host");
+    char *repo_label = name ? g_strdup_printf("Open Repository on %s", name)
+                            : g_strdup("Open Repository on Host");
+    if (app->menu_host_file)
+        gtk_button_set_label(GTK_BUTTON(app->menu_host_file), file_label);
+    if (app->menu_host_repo)
+        gtk_button_set_label(GTK_BUTTON(app->menu_host_repo), repo_label);
+    g_free(file_label);
+    g_free(repo_label);
+}
+
+static void update_repo_status(App *app) {
+    if (!app->status_repo) return;
+    char text[512] = "";
+    char tip[1600] = "";
+    if (app->repo_ok) {
+        if (app->repo.owner[0] && app->repo.repo[0]) {
+            if (app->repo.branch[0])
+                snprintf(text, sizeof text, "%s/%s · %s", app->repo.owner,
+                         app->repo.repo, app->repo.branch);
+            else
+                snprintf(text, sizeof text, "%s/%s", app->repo.owner,
+                         app->repo.repo);
+        } else if (app->repo.branch[0]) {
+            snprintf(text, sizeof text, "%s", app->repo.branch);
+        }
+        if (app->repo.remote_url[0])
+            snprintf(tip, sizeof tip, "%s%s%s", app->repo.root,
+                     app->repo.branch[0] ? "\nbranch: " : "",
+                     app->repo.branch[0] ? app->repo.branch : "");
+        else if (app->repo.root[0])
+            snprintf(tip, sizeof tip, "%s", app->repo.root);
+    }
+    if (strcmp(text, app->repo_label_text)) {
+        snprintf(app->repo_label_text, sizeof app->repo_label_text, "%s", text);
+        gtk_label_set_text(GTK_LABEL(app->status_repo), text);
+    }
+    const char *old_tip = g_object_get_data(G_OBJECT(app->status_repo), "ate-tip");
+    if (!old_tip || strcmp(old_tip, tip)) {
+        g_object_set_data_full(G_OBJECT(app->status_repo), "ate-tip",
+                               g_strdup(tip), g_free);
+        gtk_widget_set_tooltip_text(app->status_repo, tip[0] ? tip : NULL);
+    }
+}
+
 static void update_ui(App *app) {
     if (!app) return;
     if (app->on_home || !app->ed) {
@@ -646,8 +736,16 @@ static void update_ui(App *app) {
             gtk_style_context_remove_class(
                 gtk_widget_get_style_context(app->status_dirty), "ate-accent");
         }
+        app->repo_path[0] = '\0';
+        app->repo_ok = false;
+        app->repo_host = NULL;
+        update_host_menu(app);
+        update_repo_status(app);
         return;
     }
+    repo_refresh(app);
+    update_host_menu(app);
+    update_repo_status(app);
     const char *title = ate_editor_title(app->ed);
     bool mod = ate_editor_modified(app->ed);
     char *wtitle = g_strdup_printf("%s%s — Lyra", title, mod ? "*" : "");
@@ -1817,6 +1915,82 @@ static void open_terminal_here(App *app) {
     g_free(prog);
 }
 
+static void open_on_host(App *app, bool repo_only) {
+    if (!app || !app->ed) {
+        show_error(app, "Open a saved file first.");
+        return;
+    }
+    const char *path = ate_editor_path(app->ed);
+    if (!path || !path[0]) {
+        show_error(app, "Save the file first so its repository can be found.");
+        return;
+    }
+    repo_refresh(app);
+    const AteGitRepo *repo = &app->repo;
+    if (!app->repo_ok) {
+        show_error(app, "This file is not inside a git repository.");
+        return;
+    }
+    if (!repo->host[0] || !repo->owner[0] || !repo->repo[0]) {
+        show_error(app,
+                   "This repository has no usable remote URL (add an origin).");
+        return;
+    }
+    if (!app->repo_host) {
+        char *msg = g_strdup_printf(
+            "No host extension matches %s.\n"
+            "Add a kind=host .ate file under ~/.config/atlas-edit/extensions/.",
+            repo->host);
+        show_error(app, msg);
+        g_free(msg);
+        return;
+    }
+    char *url;
+    if (repo_only) {
+        url = ate_ext_expand_url(app->repo_host->repo_url, repo->host,
+                                 repo->owner, repo->repo, repo->branch, "", 0);
+    } else {
+        char rel[1024];
+        if (!ate_git_file_rel(repo, path, rel, sizeof rel)) {
+            show_error(app, "This file is outside the repository root.");
+            return;
+        }
+        const char *branch = repo->branch[0] ? repo->branch : "HEAD";
+        url = ate_ext_expand_url(app->repo_host->file_url, repo->host,
+                                 repo->owner, repo->repo, branch, rel,
+                                 ate_editor_line(app->ed) + 1);
+    }
+    if (!url) {
+        show_error(app, "Could not build the host URL from the extension.");
+        return;
+    }
+    if (strncmp(url, "https://", 8) != 0 && strncmp(url, "http://", 7) != 0) {
+        free(url);
+        show_error(app,
+                   "The host extension produced a non-HTTP URL; refusing to open it.");
+        return;
+    }
+    char *prog = g_find_program_in_path("xdg-open");
+    if (!prog) {
+        free(url);
+        show_error(app,
+                   "xdg-open was not found in PATH, so the browser could not be opened.");
+        return;
+    }
+    GError *err = NULL;
+    gchar *argv[] = {prog, url, NULL};
+    if (!g_spawn_async(NULL, argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL,
+                       &err)) {
+        char *msg = g_strdup_printf("Could not open browser:\n%s",
+                                    err ? err->message : "unknown error");
+        show_error(app, msg);
+        g_free(msg);
+        if (err) g_error_free(err);
+    }
+    g_free(prog);
+    free(url);
+}
+
 /* ---------- Home page and recent files ---------- */
 
 static char *home_short_path(const char *path) {
@@ -2432,6 +2606,10 @@ static void menu_action(App *app, const char *id) {
         goto_line_dialog(app);
     } else if (!strcmp(id, "terminal")) {
         open_terminal_here(app);
+    } else if (!strcmp(id, "openhostfile")) {
+        open_on_host(app, false);
+    } else if (!strcmp(id, "openhostrepo")) {
+        open_on_host(app, true);
     } else if (!strcmp(id, "comment")) {
         if (app->ed) ate_editor_toggle_comment(app->ed);
     } else if (!strcmp(id, "duplicate")) {
@@ -2513,6 +2691,10 @@ static GtkWidget *build_popover(App *app) {
     menu_button(app, box, "Toggle Comment", "comment");
     menu_button(app, box, "Duplicate Line", "duplicate");
     menu_button(app, box, "Open Terminal Here", "terminal");
+    app->menu_host_file =
+        menu_button(app, box, "Open File on Host", "openhostfile");
+    app->menu_host_repo =
+        menu_button(app, box, "Open Repository on Host", "openhostrepo");
     menu_button(app, box, "Panel Glass…", "glass");
     menu_button(app, box, "About Lyra", "about");
     GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
@@ -2965,6 +3147,14 @@ static void build_window(App *app) {
     app->status_theme = gtk_label_new(app->theme->name);
     gtk_style_context_add_class(gtk_widget_get_style_context(app->status_theme),
                                 "ate-dim");
+    app->status_repo = gtk_label_new("");
+    gtk_label_set_ellipsize(GTK_LABEL(app->status_repo), PANGO_ELLIPSIZE_END);
+    gtk_label_set_max_width_chars(GTK_LABEL(app->status_repo), 48);
+    gtk_widget_set_halign(app->status_repo, GTK_ALIGN_START);
+    gtk_widget_set_no_show_all(app->status_repo, TRUE);
+    gtk_widget_show(app->status_repo);
+    gtk_style_context_add_class(gtk_widget_get_style_context(app->status_repo),
+                                "ate-dim");
     app->status_mesh = gtk_label_new("");
     gtk_label_set_ellipsize(GTK_LABEL(app->status_mesh), PANGO_ELLIPSIZE_END);
     gtk_label_set_max_width_chars(GTK_LABEL(app->status_mesh), 72);
@@ -2979,6 +3169,7 @@ static void build_window(App *app) {
     gtk_style_context_add_class(gtk_widget_get_style_context(enc), "ate-dim");
     gtk_box_pack_start(GTK_BOX(status), app->status_lang, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(status), app->status_theme, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(status), app->status_repo, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(status), app->status_mesh, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(status), app->status_dirty, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(status), enc, FALSE, FALSE, 0);

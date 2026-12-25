@@ -166,7 +166,9 @@ The header buttons are Sidebar, New, Open, Save and Quick Open; the menu has
 theme selection, Home, New Tab, Open File…, Open Folder…, Quick Open, Search in
 Project, Toggle Sidebar, Close Tab, Save As, Find, Replace, Go to Line, Toggle
 Comment, Duplicate Line, **Open Terminal Here** (starts `atlas-terminal` in the
-file's folder when it is installed), Panel Glass… and About Lyra. The find bar
+file's folder when it is installed), **Open File on Host** / **Open
+Repository on Host** (use the matching git host extension for the active file's
+repository), Panel Glass… and About Lyra. The find bar
 shows a live match count; **Replace All** replaces every literal match as one
 undoable edit and never merges with your next typing run.
 
@@ -179,6 +181,54 @@ background becomes transparent and those panels turn translucent, and the
 compositor blurs behind them when it supports
 `_KDE_NET_WM_BLUR_BEHIND_REGION`. Without a compositor the panels fall back to
 opaque. Closing the dialog saves the settings to the config file.
+
+## Extensions
+
+Lyra loads small declarative `.ate` files (key=value lines, `format=1`,
+max 32 KiB each, max 64 loaded) from `ATLAS_EDIT_EXTENSIONS` (colon-separated
+directories) or, by default, `atlas-edit/extensions` under the XDG data and
+config directories. System extensions ship in
+`/usr/local/share/atlas-edit/extensions`; user files in
+`~/.config/atlas-edit/extensions` override them by id. Files contain no
+executable code and no network access is performed.
+
+Language extensions add syntax highlighting for new file types. Example
+`~/.config/atlas-edit/extensions/zig.ate`:
+
+```
+format=1
+id=zig
+name=Zig
+kind=language
+extensions=zig
+filenames=build.zig
+line_comment=//
+block_start=/*
+block_end=*/
+quotes="'
+keywords=const var fn pub return if else while for switch struct enum
+types=u8 u16 u32 u64 i32 usize bool void
+```
+
+Host extensions map git remotes to web URLs for the two host menu actions and
+the status-bar repository label (`owner/repo · branch`). Templates accept
+`{host}`, `{owner}`, `{repo}`, `{branch}`, `{path}` and `{line}`;
+only `http://` and `https://` results are opened, via `xdg-open` when you
+click the menu item. Shipped: `rust`, `go`, `java` (languages) and
+`github`, `gitlab` (hosts). Example host extension:
+
+```
+format=1
+id=gitea
+name=Gitea
+kind=host
+hosts=git.example.org
+repo_url=https://{host}/{owner}/{repo}
+file_url=https://{host}/{owner}/{repo}/src/branch/{branch}/{path}#L{line}
+```
+
+Malformed files, unknown keys and invalid ids are skipped/ignored safely.
+Editing uses plain user files; no extension is required to edit.
 
 ## Configuration (optional)
 
@@ -223,7 +273,7 @@ edits, cursor moves or theme changes and removed on exit.
 {
   "node": "atlas-edit",
   "contract": 1,
-  "version": "0.5.0",
+  "version": "0.6.0",
   "present": true,
   "pid": 12345,
   "updated": 1798149562,
@@ -262,11 +312,11 @@ atlas-edit --status --json
 ```
 
 This prints the current status file, or
-`{"node":"atlas-edit","contract":1,"version":"0.5.0","present":false}` when
+`{"node":"atlas-edit","contract":1,"version":"0.6.0","present":false}` when
 Lyra is not running. Treat the file as absent if the process is gone or
 the JSON is invalid.
 
-## Limitations in 0.5.0
+## Limitations in 0.6.0
 
 No split views or tab drag-reordering yet. Session restore remembers named file
 paths, cursor positions, the active tab, project folder and sidebar state, but
@@ -277,15 +327,19 @@ at most 4,000 non-ignored files; the project tree lists one folder level at a
 time with no rename/delete/move actions. Find and Replace is literal only (no
 regular expressions or per-match replace prompts). Long lines scroll
 horizontally rather than wrapping. Reloading an externally modified file
-discards unsaved edits and resets undo history.
+discards unsaved edits and resets undo history. Extensions use a small generic
+highlighter (keywords, types, strings, comments, numbers and punctuation), not
+full grammars; host actions need a git repository with a parseable remote and
+a matching host extension, and a detached HEAD links to the commit id.
 
 ## Development
 
 `make test` builds and runs the core self-tests (buffer, undo/redo, UTF-8,
 atomic and bounded file I/O, highlighter, literal search/replace-all, JSON
 helpers, project listing/scan/search caps and skipping rules, session v1/v2
-validation, constellation mesh parsing and status output) without a display or
-GTK.
+validation, constellation mesh parsing and status output, extension manifest
+parsing/highlighting/URL templates and git metadata lookup) without a display
+or GTK.
 Source layout and design notes are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Licence

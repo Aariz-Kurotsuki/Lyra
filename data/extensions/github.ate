@@ -1,0 +1,8 @@
+# Lyra git host extension: GitHub (github.com and GitHub Enterprise hosts)
+format=1
+id=github
+name=GitHub
+kind=host
+hosts=github.com,www.github.com
+repo_url=https://{host}/{owner}/{repo}
+file_url=https://{host}/{owner}/{repo}/blob/{branch}/{path}#L{line}

@@ -401,11 +401,13 @@ static bool apply_block_dup(AteBuffer *b, size_t line, size_t remove_count,
         free_block(copy, add_count);
         return false;
     }
+    /* Free the removed lines before moving the tail: when add_count is
+     * smaller, the moved tail lands inside the removed range. */
+    for (size_t i = 0; i < remove_count; i++) free_line(&b->lines[line + i]);
     size_t tail = b->count - (line + remove_count);
     if (tail > 0)
         memmove(&b->lines[line + add_count], &b->lines[line + remove_count],
                 tail * sizeof *b->lines);
-    for (size_t i = 0; i < remove_count; i++) free_line(&b->lines[line + i]);
     for (size_t i = 0; i < add_count; i++) b->lines[line + i] = copy[i];
     free(copy);
     b->count = new_count;

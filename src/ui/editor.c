@@ -1117,11 +1117,8 @@ long ate_editor_replace_all(AteEditor *ed, const char *needle,
 
 void ate_editor_toggle_comment(AteEditor *ed) {
     if (!ed || ed->buf.count == 0) return;
-    const char *prefix = (ed->lang == ATE_LANG_C || ed->lang == ATE_LANG_JS ||
-                          ed->lang == ATE_LANG_JSON)
-                             ? "//"
-                             : "#";
-    if (ed->lang == ATE_LANG_MARKDOWN) prefix = "<!--";
+    const char *prefix = ate_lang_line_comment(ed->lang);
+    if (!prefix) prefix = "#";
     size_t plen = strlen(prefix);
     size_t start = ed->cur_line, end = ed->cur_line;
     size_t sl, sc, el, ec;
