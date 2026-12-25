@@ -60,12 +60,24 @@ Debian/Ubuntu).
 ```sh
 make
 make test
-sudo make install
 ```
 
-The binary installs to `/usr/local/bin/atlas-edit`, with the desktop entry
-and scalable icon under `/usr/local/share`. Remove them with
-`sudo make uninstall`. `make clean` removes local build output.
+Install (binary, desktop entry, icon and menu/icon cache refresh):
+
+```sh
+sudo make install                       # system-wide (/usr/local)
+make install PREFIX=$HOME/.local        # per-user, no sudo
+make install DESTDIR=/tmp/pkg PREFIX=/usr  # staged packaging install
+sudo make uninstall                     # remove the installed files
+```
+
+`PREFIX` (default `/usr/local`) selects the install root, `BINDIR`/`APPDIR`/
+`ICONDIR` can override individual locations, and `DESTDIR` supports staging.
+`update-desktop-database` and `gtk-update-icon-cache` run only for real
+(non-staged) installs when those tools are available. Uninstall accepts the
+same overrides.
+
+`make clean` removes local build output.
 
 Lyra keeps the internal names `atlas-edit` (binary, desktop file, config,
 cache/state directories and constellation node id) for compatibility; Lyra is

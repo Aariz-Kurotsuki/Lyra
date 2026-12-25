@@ -38,12 +38,33 @@ clean:
 	rm -f atlas-edit tests/test_core
 
 PREFIX ?= /usr/local
+BINDIR ?= $(PREFIX)/bin
+DATADIR ?= $(PREFIX)/share
+APPDIR ?= $(DATADIR)/applications
+ICONDIR ?= $(DATADIR)/icons/hicolor/scalable/apps
+
 install: atlas-edit
-	install -Dm755 atlas-edit $(DESTDIR)$(PREFIX)/bin/atlas-edit
-	install -Dm644 data/atlas-edit.desktop $(DESTDIR)$(PREFIX)/share/applications/atlas-edit.desktop
-	install -Dm644 data/atlas-edit.svg $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/atlas-edit.svg
+	install -Dm755 atlas-edit "$(DESTDIR)$(BINDIR)/atlas-edit"
+	install -Dm644 data/atlas-edit.desktop "$(DESTDIR)$(APPDIR)/atlas-edit.desktop"
+	install -Dm644 data/atlas-edit.svg "$(DESTDIR)$(ICONDIR)/atlas-edit.svg"
+	@if [ -z "$(DESTDIR)" ]; then \
+	  if command -v update-desktop-database >/dev/null 2>&1; then \
+	    update-desktop-database "$(APPDIR)" >/dev/null 2>&1 || true; \
+	  fi; \
+	  if command -v gtk-update-icon-cache >/dev/null 2>&1; then \
+	    gtk-update-icon-cache -f -t "$(DATADIR)/icons/hicolor" >/dev/null 2>&1 || true; \
+	  fi; \
+	fi
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/atlas-edit \
-	      $(DESTDIR)$(PREFIX)/share/applications/atlas-edit.desktop \
-	      $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/atlas-edit.svg
+	rm -f "$(DESTDIR)$(BINDIR)/atlas-edit" \
+	      "$(DESTDIR)$(APPDIR)/atlas-edit.desktop" \
+	      "$(DESTDIR)$(ICONDIR)/atlas-edit.svg"
+	@if [ -z "$(DESTDIR)" ]; then \
+	  if command -v update-desktop-database >/dev/null 2>&1; then \
+	    update-desktop-database "$(APPDIR)" >/dev/null 2>&1 || true; \
+	  fi; \
+	  if command -v gtk-update-icon-cache >/dev/null 2>&1; then \
+	    gtk-update-icon-cache -f -t "$(DATADIR)/icons/hicolor" >/dev/null 2>&1 || true; \
+	  fi; \
+	fi
