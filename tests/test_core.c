@@ -968,11 +968,12 @@ static void test_extensions(void) {
     char *dir = mkdtemp(tmpl);
     CHECK(dir != NULL);
     if (!dir) return;
-    char rust[512], bad[512], host[512], note[512], gdir[512];
-    snprintf(rust, sizeof rust, "%s/rust.ate", dir);
-    snprintf(bad, sizeof bad, "%s/bad.ate", dir);
-    snprintf(host, sizeof host, "%s/github.ate", dir);
+    char rust[512], bad[512], host[512], note[512], gdir[512], legacy[512];
+    snprintf(rust, sizeof rust, "%s/rust.ly", dir);
+    snprintf(bad, sizeof bad, "%s/bad.ly", dir);
+    snprintf(host, sizeof host, "%s/github.ly", dir);
     snprintf(note, sizeof note, "%s/notes.txt", dir);
+    snprintf(legacy, sizeof legacy, "%s/legacy.ate", dir);
     char gfile2[600];
     write_text_file(rust,
                     "format=1\n"
@@ -988,6 +989,10 @@ static void test_extensions(void) {
                     "repo_url=https://{host}/{owner}/{repo}\n"
                     "file_url=https://{host}/{owner}/{repo}/blob/{branch}/{path}#L{line}\n");
     write_text_file(note, "ignored\n");
+    /* The old .ate suffix is no longer treated as an extension manifest. */
+    write_text_file(legacy,
+                    "format=1\nid=legacy\nname=Legacy\nkind=language\n"
+                    "extensions=lg\nkeywords=old\n");
 
     AteExtensionRegistry reg;
     ate_ext_registry_init(&reg);
@@ -1035,7 +1040,7 @@ static void test_extensions(void) {
     CHECK(ate_ext_find_host(&reg, "gitlab.com")->name[0] == 'G');
     ate_ext_registry_free(&reg);
 
-    /* Directory load skips malformed manifests and non-.ate files. */
+    /* Directory load skips malformed manifests and non-.ly files. */
     write_text_file(bad, "id=broken\nkind=nope\n");
     AteExtensionRegistry reg2;
     ate_ext_registry_init(&reg2);
@@ -1060,7 +1065,7 @@ static void test_extensions(void) {
     /* Global registry drives the highlighter and comment prefix. */
     snprintf(gdir, sizeof gdir, "%s/global", dir);
     CHECK(mkdir(gdir, 0700) == 0);
-    snprintf(gfile2, sizeof gfile2, "%s/rust.ate", gdir);
+    snprintf(gfile2, sizeof gfile2, "%s/rust.ly", gdir);
     write_text_file(gfile2,
                     "format=1\nid=rust\nname=Rust\nkind=language\n"
                     "extensions=rs\nfilenames=Makefile\n"
@@ -1100,6 +1105,35 @@ static void test_extensions(void) {
     sn = ate_highlight_line(rl, num, strlen(num), sp, 64, &state);
     CHECK(count_spans(sp, sn, ATE_TOK_NUMBER) == 1);
     CHECK(count_spans(sp, sn, ATE_TOK_PUNCT) == 1);
+
+    /* A block opener that extends the line-comment prefix, as in BloomX's
+     * /// ... /// comments, must win over //. */
+    snprintf(gfile2, sizeof gfile2, "%s/bloomx.ly", gdir);
+    write_text_file(gfile2,
+                    "format=1\nid=bloomx\nname=BloomX\nkind=language\n"
+                    "extensions=bx\nline_comment=//\n"
+                    "block_start=///\nblock_end=///\nquotes=\"\n"
+                    "keywords=letx func cycle if else while each in true none\n"
+                    "types=any int float str bool void list map\n");
+    ate_ext_reset_global();
+    AteLang bl = ate_lang_from_path("/tmp/project/main.bx");
+    CHECK(bl >= ATE_LANG_CUSTOM_BASE);
+    CHECK(!strcmp(ate_lang_name(bl), "BloomX"));
+    state = 0;
+    const char *bx1 = "/// multi";
+    sn = ate_highlight_line(bl, bx1, strlen(bx1), sp, 64, &state);
+    CHECK(state == 1 && count_spans(sp, sn, ATE_TOK_COMMENT) == 1);
+    const char *bx2 = "still /// letx x: \"hi\" // note";
+    sn = ate_highlight_line(bl, bx2, strlen(bx2), sp, 64, &state);
+    CHECK(state == 0);
+    CHECK(count_spans(sp, sn, ATE_TOK_COMMENT) == 2);
+    CHECK(count_spans(sp, sn, ATE_TOK_KEYWORD) == 1);
+    CHECK(count_spans(sp, sn, ATE_TOK_STRING) == 1);
+    state = 0;
+    const char *bx3 = "/// one line /// func f";
+    sn = ate_highlight_line(bl, bx3, strlen(bx3), sp, 64, &state);
+    CHECK(state == 0 && count_spans(sp, sn, ATE_TOK_COMMENT) == 1);
+    CHECK(count_spans(sp, sn, ATE_TOK_KEYWORD) == 1);
     ate_ext_reset_global();
     unsetenv("ATLAS_EDIT_EXTENSIONS");
 

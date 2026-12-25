@@ -599,10 +599,8 @@ static void scan_custom(Sink *s, const AteExtension *e, int *state) {
             i++;
             continue;
         }
-        if (lcomment && lcomment[0] && tok_at(line, len, i, lcomment)) {
-            emit(s, i, len, ATE_TOK_COMMENT);
-            break;
-        }
+        /* Check the block opener first so a longer delimiter such as /// is
+         * not swallowed by a shorter line-comment prefix such as //. */
         if (has_block && tok_at(line, len, i, bstart)) {
             size_t from = i + strlen(bstart);
             size_t found = tok_find(line, len, from, bend);
@@ -614,6 +612,10 @@ static void scan_custom(Sink *s, const AteExtension *e, int *state) {
             emit(s, i, found + strlen(bend), ATE_TOK_COMMENT);
             i = found + strlen(bend);
             continue;
+        }
+        if (lcomment && lcomment[0] && tok_at(line, len, i, lcomment)) {
+            emit(s, i, len, ATE_TOK_COMMENT);
+            break;
         }
         if (c && strchr(quotes, (int)c)) {
             size_t end = scan_quoted(line, len, i, (char)c, c == '`');

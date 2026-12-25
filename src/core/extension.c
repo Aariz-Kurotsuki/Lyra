@@ -373,7 +373,7 @@ size_t ate_ext_load_dir(AteExtensionRegistry *reg, const char *dir) {
     while ((de = readdir(d)) != NULL) {
         if (de->d_name[0] == '.') continue;
         size_t l = strlen(de->d_name);
-        if (l < 4 || strcmp(de->d_name + l - 4, ".ate")) continue;
+        if (l < 3 || strcmp(de->d_name + l - 3, ".ly")) continue;
         if (n >= ATE_EXT_DIR_FILES) break;
         names[n] = dup_str(de->d_name);
         if (!names[n]) break;

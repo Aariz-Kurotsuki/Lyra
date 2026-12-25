@@ -1939,7 +1939,7 @@ static void open_on_host(App *app, bool repo_only) {
     if (!app->repo_host) {
         char *msg = g_strdup_printf(
             "No host extension matches %s.\n"
-            "Add a kind=host .ate file under ~/.config/atlas-edit/extensions/.",
+            "Add a kind=host .ly file under ~/.config/atlas-edit/extensions/.",
             repo->host);
         show_error(app, msg);
         g_free(msg);

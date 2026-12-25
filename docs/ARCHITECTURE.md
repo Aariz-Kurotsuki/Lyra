@@ -32,7 +32,7 @@ Lyra (binary and node id `atlas-edit`) is split into a display-free core
   `ATE_LANG_CUSTOM_BASE`; `ate_lang_line_comment` supplies the comment
   prefix. Each line returns spans (byte ranges + token kind) and a carry-over
   state for multi-line block comments. No regex library.
-- **`extension.c` / `extension.h`** — declarative `.ate` manifest registry
+- **`extension.c` / `extension.h`** — declarative `.ly` manifest registry
   (no code execution). Line-based `key=value` parsing requires `format=1`,
   validates `kind` (`language`/`host`) and an id of
   `[A-Za-z0-9_-]{1,31}`, strips one matching quote pair, normalizes
@@ -43,7 +43,8 @@ Lyra (binary and node id `atlas-edit`) is split into a display-free core
   `repo_url`, `file_url`; URL templates expand `{host}`, `{owner}`,
   `{repo}`, `{branch}`, `{path}`, `{line}` with percent-encoding and
   reject unknown placeholders. Files are capped at 32 KiB, directories load
-  sorted `*.ate` files (max 256, max 64 loaded). Search order:
+  sorted `*.ly` files (max 256, max 64 loaded); old `.ate` files are
+  ignored. Search order:
   `ATLAS_EDIT_EXTENSIONS` (colon-separated) or XDG system data dirs then
   user config/data dirs under `atlas-edit/extensions` so user files override
   by id. A lazy global registry feeds the highlighter and UI.

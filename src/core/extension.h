@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-/* Declarative Lyra extensions (*.ate): small key=value manifests loaded from
+/* Declarative Lyra extensions (*.ly): small key=value manifests loaded from
  * extension directories. Two kinds exist:
  *
  *   kind=language   file suffixes/filenames, comments, keyword and type lists
@@ -53,7 +53,7 @@ void ate_ext_registry_free(AteExtensionRegistry *reg);
 bool ate_ext_load_file(AteExtensionRegistry *reg, const char *path, char *err,
                        size_t errsz);
 
-/* Loads every *.ate file in dir (sorted, bounded). Returns files loaded. */
+/* Loads every *.ly file in dir (sorted, bounded). Returns files loaded. */
 size_t ate_ext_load_dir(AteExtensionRegistry *reg, const char *dir);
 
 /* Loads the standard extension directories. ATLAS_EDIT_EXTENSIONS, when set,

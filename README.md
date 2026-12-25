@@ -184,17 +184,19 @@ opaque. Closing the dialog saves the settings to the config file.
 
 ## Extensions
 
-Lyra loads small declarative `.ate` files (key=value lines, `format=1`,
+Lyra loads small declarative `.ly` files (key=value lines, `format=1`,
 max 32 KiB each, max 64 loaded) from `ATLAS_EDIT_EXTENSIONS` (colon-separated
 directories) or, by default, `atlas-edit/extensions` under the XDG data and
 config directories. System-wide extensions can be placed in
 `/usr/local/share/atlas-edit/extensions`; user files in
 `~/.config/atlas-edit/extensions` override them by id. No extension files
 are bundled in the source repository. Files contain no executable code and no
-network access is performed.
+network access is performed. Full field reference, host examples and the
+Bloom-X extension instructions are in
+[docs/EXTENSIONS.md](docs/EXTENSIONS.md).
 
 Language extensions add syntax highlighting for new file types. Example
-`~/.config/atlas-edit/extensions/zig.ate`:
+`~/.config/atlas-edit/extensions/zig.ly`:
 
 ```
 format=1
